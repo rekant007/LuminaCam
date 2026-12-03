@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'luminacam-v9';
+const CACHE_VERSION = 'luminacam-v10';
 const APP_SHELL = [
   './',
   './index.html',

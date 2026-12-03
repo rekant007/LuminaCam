@@ -170,16 +170,18 @@ body {
   touch-action: pan-y;
 }
 
-/* Hidden active stream decoder; 640x480 WebGL2 live canvas renders viewfinder */
+/* Native hardware video layer (zero JS/WebGL overhead in default 1x Pixel True live view) */
 .preview-decoder {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  opacity: 0.001;
-  pointer-events: none;
+  width: 100%;
+  max-width: 640px;
+  height: 100%;
+  object-fit: cover;
+  display: block;
 }
 
 .live-canvas {
+  position: absolute;
+  inset: 0;
   width: 100%;
   max-width: 640px;
   height: 100%;

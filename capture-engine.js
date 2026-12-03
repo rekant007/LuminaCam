@@ -141,7 +141,12 @@ export class CameraEngine {
     this.isMock = false;
     this.photoMaxSize = null;
 
-    // 640x480 internal preview buffer to keep 4GB RAM devices fast & leak-free
+    const isLowMem =
+      (typeof navigator.deviceMemory === 'number' && navigator.deviceMemory <= 4) ||
+      /Android|Mobi/i.test(navigator.userAgent);
+    this.maxCaptureDim = isLowMem ? 1600 : 2048;
+
+    // 640x480 internal preview buffer (used for Mock mode; live mode uploads <video> directly)
     this.previewBuffer = document.createElement('canvas');
     this.previewBuffer.width = 640;
     this.previewBuffer.height = 480;
@@ -157,18 +162,11 @@ export class CameraEngine {
       throw new Error('Camera API unavailable in this browser.');
     }
 
+    // Request 1080p/720p for smooth mobile preview decoding; takePhoto() still captures higher sensor res
     const attempts = [
       {
         video: {
           facingMode: { exact: facingMode },
-          width: { ideal: 3840 },
-          height: { ideal: 2160 },
-        },
-        audio: false,
-      },
-      {
-        video: {
-          facingMode: { ideal: facingMode },
           width: { ideal: 1920 },
           height: { ideal: 1080 },
         },
@@ -179,6 +177,14 @@ export class CameraEngine {
           facingMode: { ideal: facingMode },
           width: { ideal: 1280 },
           height: { ideal: 720 },
+        },
+        audio: false,
+      },
+      {
+        video: {
+          facingMode: { ideal: facingMode },
+          width: { ideal: 640 },
+          height: { ideal: 480 },
         },
         audio: false,
       },
@@ -257,18 +263,16 @@ export class CameraEngine {
   }
 
   /**
-   * Renders the current live frame (camera video or synthetic mock) into the
-   * 640x480 internal buffer and returns the canvas for WebGL2 preview upload.
+   * Returns direct <video> element for zero-copy GPU texture upload in live mode,
+   * or updates the 640x480 synthetic buffer in Mock mode.
    */
   samplePreviewFrame(timeMs = performance.now()) {
-    const w = this.previewBuffer.width;
-    const h = this.previewBuffer.height;
-    const ctx = this.previewCtx;
-
     if (this.isMock) {
+      const w = this.previewBuffer.width;
+      const h = this.previewBuffer.height;
       const swayX = Math.sin(timeMs * 0.0012) * 3;
       const swayY = Math.cos(timeMs * 0.0015) * 2;
-      drawSyntheticScene(ctx, w, h, {
+      drawSyntheticScene(this.previewCtx, w, h, {
         gain: 1.0,
         dx: swayX,
         dy: swayY,
@@ -279,24 +283,7 @@ export class CameraEngine {
     }
 
     if (this.videoEl && this.videoEl.readyState >= 2 && this.videoEl.videoWidth > 0) {
-      const vw = this.videoEl.videoWidth;
-      const vh = this.videoEl.videoHeight;
-      // Fit/crop center to 640x480 aspect cleanly
-      const targetAspect = w / h;
-      const srcAspect = vw / vh;
-      let sx = 0;
-      let sy = 0;
-      let sw = vw;
-      let sh = vh;
-      if (srcAspect > targetAspect) {
-        sw = vh * targetAspect;
-        sx = (vw - sw) * 0.5;
-      } else {
-        sh = vw / targetAspect;
-        sy = (vh - sh) * 0.5;
-      }
-      ctx.drawImage(this.videoEl, sx, sy, sw, sh, 0, 0, w, h);
-      return this.previewBuffer;
+      return this.videoEl;
     }
 
     return null;
@@ -400,19 +387,37 @@ export class CameraEngine {
     }
   }
 
+  async _clampBitmapSize(bitmap) {
+    const maxDim = Math.max(bitmap.width, bitmap.height);
+    if (maxDim <= this.maxCaptureDim) return bitmap;
+    const scale = this.maxCaptureDim / maxDim;
+    const resizeWidth = Math.round(bitmap.width * scale);
+    const resizeHeight = Math.round(bitmap.height * scale);
+    const resized = await createImageBitmap(bitmap, {
+      resizeWidth,
+      resizeHeight,
+      resizeQuality: 'high',
+    });
+    bitmap.close();
+    return resized;
+  }
+
   async _captureSingleFrame() {
-    // Primary path: full-sensor ImageCapture.takePhoto()
+    // Primary path: ImageCapture.takePhoto() capped to 4GB-RAM-safe resolution
     if (this.imageCapture) {
       try {
         const photoSettings = {};
         if (this.photoMaxSize) {
-          photoSettings.imageWidth = this.photoMaxSize.width;
-          photoSettings.imageHeight = this.photoMaxSize.height;
+          const maxDim = Math.max(this.photoMaxSize.width, this.photoMaxSize.height);
+          const scale = maxDim > this.maxCaptureDim ? this.maxCaptureDim / maxDim : 1;
+          photoSettings.imageWidth = Math.round(this.photoMaxSize.width * scale);
+          photoSettings.imageHeight = Math.round(this.photoMaxSize.height * scale);
         }
         const blob = await this.imageCapture.takePhoto(
           Object.keys(photoSettings).length ? photoSettings : undefined
         );
-        return await createImageBitmap(blob);
+        const rawBmp = await createImageBitmap(blob);
+        return await this._clampBitmapSize(rawBmp);
       } catch {
         // Fall back to high-res video frame capture if takePhoto fails
       }
@@ -421,11 +426,14 @@ export class CameraEngine {
     // Fallback path: draw full-res <video> frame onto offscreen canvas
     const vw = this.videoEl.videoWidth || 1280;
     const vh = this.videoEl.videoHeight || 720;
+    const scale = Math.max(vw, vh) > this.maxCaptureDim ? this.maxCaptureDim / Math.max(vw, vh) : 1;
+    const cw = Math.round(vw * scale);
+    const ch = Math.round(vh * scale);
     const canvas = document.createElement('canvas');
-    canvas.width = vw;
-    canvas.height = vh;
+    canvas.width = cw;
+    canvas.height = ch;
     const ctx = canvas.getContext('2d');
-    ctx.drawImage(this.videoEl, 0, 0, vw, vh);
+    ctx.drawImage(this.videoEl, 0, 0, cw, ch);
     const bitmap = await createImageBitmap(canvas);
     canvas.width = 0;
     canvas.height = 0;

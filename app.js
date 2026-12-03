@@ -127,23 +127,52 @@ function updateTestHud() {
   }
 }
 
+function needsWebGLPreview() {
+  if (camera.isMock || state.liveSplit || state.zoom > 1.01 || state.profile !== 'pixel') {
+    return true;
+  }
+  if (state.mode === 'pro') {
+    const swEv = !state.hwCaps?.exposureCompensation?.supported && Math.abs(state.proValues.ev) > 0.05;
+    const swWb =
+      !state.hwCaps?.colorTemperature?.supported && Math.abs(state.proValues.wb - 5500) > 50;
+    if (swEv || swWb) return true;
+  }
+  return false;
+}
+
 function startPreviewLoop() {
   if (state.previewRaf) cancelAnimationFrame(state.previewRaf);
+  let lastRenderTs = 0;
 
   const tick = (now) => {
-    const src = camera.samplePreviewFrame(now);
-    if (src && liveViewfinder) {
-      const useSwEv = state.mode === 'pro' && !state.hwCaps?.exposureCompensation?.supported;
-      const useSwWb = state.mode === 'pro' && !state.hwCaps?.colorTemperature?.supported;
+    state.previewRaf = requestAnimationFrame(tick);
 
-      liveViewfinder.renderFrame(src, {
-        zoom: state.zoom,
-        profile: state.profile,
-        splitEnabled: state.liveSplit,
-        splitPos: state.liveSplitPos,
-        evAdjust: useSwEv ? state.proValues.ev * 0.65 : 0,
-        warmthAdjust: useSwWb ? (state.proValues.wb - 5500) / 2200 : 0,
-      });
+    // Pause viewfinder rendering completely when modal is open, capturing, or tab hidden
+    const modalOpen = !els.compareModal.classList.contains('hidden');
+    if (document.hidden || modalOpen || state.busy) {
+      return;
+    }
+
+    const useWebGL = needsWebGLPreview();
+    els.liveCanvas.classList.toggle('hidden', !useWebGL);
+
+    // Throttle WebGL preview uploads to ~30fps to prevent 4GB RAM Android thermal/GPU lag
+    if (useWebGL && now - lastRenderTs >= 32) {
+      lastRenderTs = now;
+      const src = camera.samplePreviewFrame(now);
+      if (src && liveViewfinder) {
+        const useSwEv = state.mode === 'pro' && !state.hwCaps?.exposureCompensation?.supported;
+        const useSwWb = state.mode === 'pro' && !state.hwCaps?.colorTemperature?.supported;
+
+        liveViewfinder.renderFrame(src, {
+          zoom: state.zoom,
+          profile: state.profile,
+          splitEnabled: state.liveSplit,
+          splitPos: state.liveSplitPos,
+          evAdjust: useSwEv ? state.proValues.ev * 0.65 : 0,
+          warmthAdjust: useSwWb ? (state.proValues.wb - 5500) / 2200 : 0,
+        });
+      }
     }
 
     state.fpsFrames++;
@@ -154,8 +183,6 @@ function startPreviewLoop() {
       state.fpsLastTs = now;
       updateTestHud();
     }
-
-    state.previewRaf = requestAnimationFrame(tick);
   };
 
   state.previewRaf = requestAnimationFrame(tick);

@@ -173,29 +173,7 @@ void main() {
   vec3 centerRgb = texture(u_tex, v_uv).rgb;
   vec3 centerYcc = rgbToYCbCr(centerRgb);
 
-  // 1. Extract high-frequency luminance micro-textures beforehand (eyes, hair, pores, text)
-  float smoothL = 0.0;
-  float gSum = 0.0;
-  float minL3 = 1.0;
-  float maxL3 = 0.0;
-  for (int gy = -1; gy <= 1; gy++) {
-    for (int gx = -1; gx <= 1; gx++) {
-      float gw = (gx == 0 && gy == 0) ? 4.0 : ((gx == 0 || gy == 0) ? 2.0 : 1.0);
-      vec3 s = texture(u_tex, clamp(v_uv + vec2(float(gx), float(gy)) * u_texelSize, 0.0, 1.0)).rgb;
-      float sl = 0.299 * s.r + 0.587 * s.g + 0.114 * s.b;
-      smoothL += sl * gw;
-      gSum += gw;
-      minL3 = min(minL3, sl);
-      maxL3 = max(maxL3, sl);
-    }
-  }
-  smoothL /= gSum;
-  float hiFreqDetail = centerYcc.x - smoothL;
-  // Gate high-frequency restoration away from large silhouette step edges (prevents white halos)
-  float stepGuard = 1.0 - smoothstep(0.14, 0.30, maxL3 - minL3);
-  float detailClamp = clamp(hiFreqDetail, -0.06, 0.06) * stepGuard;
-
-  // 2. Conservative bilateral denoise (sigmaColor reduced by 50% to avoid plastic skin)
+  // Conservative bilateral denoise (sigmaColor reduced 50%) + frequency separation in 17 taps
   float shadowFactor = 1.0 - smoothstep(0.08, 0.45, centerYcc.x);
   float sigmaSpace = 2.0;
   float sigmaLuma = mix(0.022, 0.036, shadowFactor) * mix(1.0, 1.25, u_nightMode);
@@ -205,40 +183,72 @@ void main() {
   float invLuma2 = -0.5 / (sigmaLuma * sigmaLuma);
   float invChroma2 = -0.5 / (sigmaChroma * sigmaChroma);
 
-  float sumY = 0.0;
-  float wY = 0.0;
-  vec2 sumC = vec2(0.0);
-  float wC = 0.0;
+  float sumY = centerYcc.x;
+  float wY = 1.0;
+  vec2 sumC = centerYcc.yz;
+  float wC = 1.0;
 
-  for (int iy = -2; iy <= 2; iy++) {
-    float dy = (abs(iy) == 2) ? float(iy) * 1.5 : float(iy) * 1.0;
-    for (int ix = -2; ix <= 2; ix++) {
-      float dx = (abs(ix) == 2) ? float(ix) * 1.5 : float(ix) * 1.0;
-      vec2 offset = vec2(dx, dy) * u_texelSize;
-      vec3 sampleYcc = rgbToYCbCr(texture(u_tex, clamp(v_uv + offset, 0.0, 1.0)).rgb);
+  float smoothL = centerYcc.x * 4.0;
+  float gSum = 4.0;
+  float minL3 = centerYcc.x;
+  float maxL3 = centerYcc.x;
 
-      float d2 = dx * dx + dy * dy;
+  // Inner 3x3 ring (8 taps): feeds both high-freq detail extraction & bilateral denoise
+  for (int gy = -1; gy <= 1; gy++) {
+    for (int gx = -1; gx <= 1; gx++) {
+      if (gx == 0 && gy == 0) continue;
+      vec2 off = vec2(float(gx), float(gy)) * u_texelSize;
+      vec3 sYcc = rgbToYCbCr(texture(u_tex, clamp(v_uv + off, 0.0, 1.0)).rgb);
+
+      float gw = (gx == 0 || gy == 0) ? 2.0 : 1.0;
+      smoothL += sYcc.x * gw;
+      gSum += gw;
+      minL3 = min(minL3, sYcc.x);
+      maxL3 = max(maxL3, sYcc.x);
+
+      float d2 = float(gx * gx + gy * gy);
       float wSpace = exp(d2 * invSpace2);
-
-      float dL = sampleYcc.x - centerYcc.x;
+      float dL = sYcc.x - centerYcc.x;
       float weightL = wSpace * exp(dL * dL * invLuma2);
-      sumY += sampleYcc.x * weightL;
+      sumY += sYcc.x * weightL;
       wY += weightL;
 
-      vec2 dC = sampleYcc.yz - centerYcc.yz;
+      vec2 dC = sYcc.yz - centerYcc.yz;
       float weightC = wSpace * exp((dot(dC, dC) + dL * dL * 0.25) * invChroma2);
-      sumC += sampleYcc.yz * weightC;
+      sumC += sYcc.yz * weightC;
       wC += weightC;
     }
   }
 
+  // Outer 2.5px 8-tap ring for 2-4px low-light chroma/luma grain blotches
+  for (int i = 0; i < 8; i++) {
+    float angle = float(i) * 0.78539816;
+    vec2 d = vec2(cos(angle), sin(angle)) * 2.5;
+    vec3 sYcc = rgbToYCbCr(texture(u_tex, clamp(v_uv + d * u_texelSize, 0.0, 1.0)).rgb);
+
+    float wSpace = exp(6.25 * invSpace2);
+    float dL = sYcc.x - centerYcc.x;
+    float weightL = wSpace * exp(dL * dL * invLuma2);
+    sumY += sYcc.x * weightL;
+    wY += weightL;
+
+    vec2 dC = sYcc.yz - centerYcc.yz;
+    float weightC = wSpace * exp((dot(dC, dC) + dL * dL * 0.25) * invChroma2);
+    sumC += sYcc.yz * weightC;
+    wC += weightC;
+  }
+
+  smoothL /= gSum;
+  float hiFreqDetail = centerYcc.x - smoothL;
+  float stepGuard = 1.0 - smoothstep(0.14, 0.30, maxL3 - minL3);
+  float detailClamp = clamp(hiFreqDetail, -0.06, 0.06) * stepGuard;
+
   float denoisedY = sumY / max(wY, 1e-5);
-  // 3. Frequency separation restore: blend 65% of extracted micro-textures back
+  // Restore 65% of micro-textures back onto denoised image
   float restoredY = clamp(denoisedY + detailClamp * 0.65, 0.0, 1.0);
 
   vec3 cleanYcc = vec3(restoredY, sumC / max(wC, 1e-5));
-  vec3 outRgb = clamp(yCbCrToRgb(cleanYcc), 0.0, 1.0);
-  fragColor = vec4(outRgb, 1.0);
+  fragColor = vec4(clamp(yCbCrToRgb(cleanYcc), 0.0, 1.0), 1.0);
 }
 `;
 
@@ -267,24 +277,20 @@ void main() {
   float baseWSum = 1.0;
   float invRange2 = -0.5 / (0.14 * 0.14);
 
-  // Edge-aware wide-radius local luminance field (radius: 12px) for halo-free clarity & backlit lift
+  // Edge-aware wide-radius local luminance field (radius: 12px) in 8 alternating taps
   for (int i = 0; i < 8; i++) {
     float angle = float(i) * 0.78539816;
     vec2 dir = vec2(cos(angle), sin(angle));
+    float rad = (i % 2 == 0) ? 6.0 : 12.0;
 
-    vec3 s1 = texture(u_tex, clamp(v_uv + dir * u_texelSize * 6.0, 0.0, 1.0)).rgb;
-    vec3 s2 = texture(u_tex, clamp(v_uv + dir * u_texelSize * 12.0, 0.0, 1.0)).rgb;
+    vec3 s = texture(u_tex, clamp(v_uv + dir * u_texelSize * rad, 0.0, 1.0)).rgb;
+    float ls = getLuma(s);
+    float ws = ((i % 2 == 0) ? 0.75 : 0.60) * exp((ls - centerL) * (ls - centerL) * invRange2);
 
-    float l1 = getLuma(s1);
-    float l2 = getLuma(s2);
+    baseLSum += ls * ws;
+    baseWSum += ws;
 
-    float w1 = 0.75 * exp((l1 - centerL) * (l1 - centerL) * invRange2);
-    float w2 = 0.55 * exp((l2 - centerL) * (l2 - centerL) * invRange2);
-
-    baseLSum += l1 * w1 + l2 * w2;
-    baseWSum += w1 + w2;
-
-    minDark = min(minDark, min(min(s1.r, min(s1.g, s1.b)), min(s2.r, min(s2.g, s2.b))));
+    minDark = min(minDark, min(s.r, min(s.g, s.b)));
   }
   float localBaseL = baseLSum / baseWSum;
 
@@ -719,7 +725,11 @@ export class WebGLProcessor {
 
     const gl = this.gl;
     this.maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
-    this.hasFloatColorBuffer = !!gl.getExtension('EXT_color_buffer_float');
+    const isLowMem =
+      (typeof navigator.deviceMemory === 'number' && navigator.deviceMemory <= 4) ||
+      /Android|Mobi/i.test(navigator.userAgent);
+    // Use RGBA8 on 4GB / mobile GPUs for 2x fill-rate and half FBO VRAM
+    this.hasFloatColorBuffer = !isLowMem && !!gl.getExtension('EXT_color_buffer_float');
 
     this.programs = {
       fusion: linkProgram(gl, VERTEX_SHADER, FUSION_FRAGMENT, 'fusion'),
@@ -971,13 +981,11 @@ export class WebGLProcessor {
         }
       }
 
-      gl.finish();
-      const gpuMs = Math.round(performance.now() - startTime);
-
       const afterBlob = await new Promise((resolve) =>
         this.canvas.toBlob((b) => resolve(b), 'image/jpeg', jpegQuality)
       );
       const beforeBlob = await beforeBlobPromise;
+      const gpuMs = Math.round(performance.now() - startTime);
 
       rawCanvas.width = 0;
       rawCanvas.height = 0;
@@ -1044,6 +1052,17 @@ export class LiveViewfinderGL {
 
     const gl = this.gl;
     this.program = linkProgram(gl, VERTEX_SHADER, LIVE_PREVIEW_FRAGMENT, 'livePreview');
+    this.locs = {
+      flipY: gl.getUniformLocation(this.program, 'u_flipY'),
+      tex: gl.getUniformLocation(this.program, 'u_tex'),
+      texelSize: gl.getUniformLocation(this.program, 'u_texelSize'),
+      zoom: gl.getUniformLocation(this.program, 'u_zoom'),
+      profile: gl.getUniformLocation(this.program, 'u_profile'),
+      splitEnabled: gl.getUniformLocation(this.program, 'u_splitEnabled'),
+      splitPos: gl.getUniformLocation(this.program, 'u_splitPos'),
+      evAdjust: gl.getUniformLocation(this.program, 'u_evAdjust'),
+      warmthAdjust: gl.getUniformLocation(this.program, 'u_warmthAdjust'),
+    };
 
     this.vao = gl.createVertexArray();
     this.vbo = gl.createBuffer();
@@ -1079,15 +1098,15 @@ export class LiveViewfinderGL {
 
     gl.viewport(0, 0, w, h);
     gl.useProgram(this.program);
-    gl.uniform1f(gl.getUniformLocation(this.program, 'u_flipY'), 1.0);
-    gl.uniform1i(gl.getUniformLocation(this.program, 'u_tex'), 0);
-    gl.uniform2f(gl.getUniformLocation(this.program, 'u_texelSize'), 1.0 / w, 1.0 / h);
-    gl.uniform1f(gl.getUniformLocation(this.program, 'u_zoom'), Math.max(1.0, Math.min(3.0, zoom)));
-    gl.uniform1i(gl.getUniformLocation(this.program, 'u_profile'), profileToIndex(profile));
-    gl.uniform1f(gl.getUniformLocation(this.program, 'u_splitEnabled'), splitEnabled ? 1.0 : 0.0);
-    gl.uniform1f(gl.getUniformLocation(this.program, 'u_splitPos'), splitPos);
-    gl.uniform1f(gl.getUniformLocation(this.program, 'u_evAdjust'), evAdjust);
-    gl.uniform1f(gl.getUniformLocation(this.program, 'u_warmthAdjust'), warmthAdjust);
+    gl.uniform1f(this.locs.flipY, 1.0);
+    gl.uniform1i(this.locs.tex, 0);
+    gl.uniform2f(this.locs.texelSize, 1.0 / w, 1.0 / h);
+    gl.uniform1f(this.locs.zoom, Math.max(1.0, Math.min(3.0, zoom)));
+    gl.uniform1i(this.locs.profile, profileToIndex(profile));
+    gl.uniform1f(this.locs.splitEnabled, splitEnabled ? 1.0 : 0.0);
+    gl.uniform1f(this.locs.splitPos, splitPos);
+    gl.uniform1f(this.locs.evAdjust, evAdjust);
+    gl.uniform1f(this.locs.warmthAdjust, warmthAdjust);
 
     gl.bindVertexArray(this.vao);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
