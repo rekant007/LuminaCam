@@ -44,6 +44,7 @@ uniform float u_weights[6];
 uniform float u_evRatios[6];
 uniform vec2 u_texelSize;
 uniform float u_nightMode;
+uniform float u_dimFactor;
 uniform float u_hasEvBracket;
 
 float getLuma(vec3 c) {
@@ -145,11 +146,12 @@ void main() {
 
   vec3 fused = (totalW > 1e-5) ? (accum / totalW) : refRgb;
 
-  // Night Sight clean shadow lift after multi-frame stack
-  if (u_nightMode > 0.5) {
+  // Adaptive dim-light & Night Sight clean shadow lift after multi-frame noise averaging
+  float dimLift = max(u_nightMode, u_dimFactor * 0.85);
+  if (dimLift > 0.05) {
     float lum = getLuma(fused);
-    float shadowMask = 1.0 - smoothstep(0.05, 0.55, lum);
-    fused = pow(max(fused, vec3(0.0)), vec3(mix(1.0, 0.74, shadowMask)));
+    float shadowMask = 1.0 - smoothstep(0.04, 0.54, lum);
+    fused = pow(max(fused, vec3(0.0)), vec3(mix(1.0, 0.72, shadowMask * dimLift)));
   }
 
   fragColor = vec4(clamp(fused, 0.0, 1.0), 1.0);
@@ -167,6 +169,7 @@ out vec4 fragColor;
 uniform sampler2D u_tex;
 uniform vec2 u_texelSize;
 uniform float u_nightMode;
+uniform float u_dimFactor;
 
 vec3 rgbToYCbCr(vec3 c) {
   float y  =  0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
@@ -191,10 +194,11 @@ void main() {
   vec3 centerYcc = rgbToYCbCr(centerRgb);
 
   // Conservative bilateral denoise (sigmaColor reduced 50%) + frequency separation in 17 taps
+  float lowLightBoost = max(u_nightMode, u_dimFactor * 0.85);
   float shadowFactor = 1.0 - smoothstep(0.08, 0.45, centerYcc.x);
   float sigmaSpace = 2.0;
-  float sigmaLuma = mix(0.022, 0.036, shadowFactor) * mix(1.0, 1.25, u_nightMode);
-  float sigmaChroma = mix(0.075, 0.125, shadowFactor) * mix(1.0, 1.25, u_nightMode);
+  float sigmaLuma = mix(0.022, 0.036, shadowFactor) * mix(1.0, 1.22, lowLightBoost);
+  float sigmaChroma = mix(0.075, 0.135, shadowFactor) * mix(1.0, 1.32, lowLightBoost);
 
   float invSpace2 = -0.5 / (sigmaSpace * sigmaSpace);
   float invLuma2 = -0.5 / (sigmaLuma * sigmaLuma);
@@ -279,6 +283,7 @@ out vec4 fragColor;
 
 uniform sampler2D u_tex;
 uniform vec2 u_texelSize;
+uniform float u_dimFactor;
 
 float getLuma(vec3 c) {
   return dot(c, vec3(0.299, 0.587, 0.114));
@@ -330,7 +335,7 @@ void main() {
   float toneGain = clarityL / max(dehazedL, 0.015);
   vec3 toned = clamp(dehazed * mix(1.0, toneGain, 0.90), 0.0, 1.0);
 
-  // 2. Targeted radius-1.0px Unsharp Mask (amount: 0.55) with highlight & 3x3 bounds clamping
+  // 2. Dual-scale edge sharpening: radius-1.0px fine crispness + 2.0px dim-light deblur acutance
   float blurL = 0.0;
   float wSum = 0.0;
   float minNeighborL = 1.0;
@@ -351,11 +356,23 @@ void main() {
   }
   blurL /= wSum;
 
-  float detail = centerL - blurL;
-  float coring = smoothstep(0.005, 0.022, abs(detail));
-  // Roll off sharpening near bright highlights so white halos never form
+  // 4-tap axial 2.0px sample for medium-scale dim-light focus/motion softness recovery
+  float l2L = getLuma(texture(u_tex, clamp(v_uv - vec2(u_texelSize.x * 2.0, 0.0), 0.0, 1.0)).rgb);
+  float l2R = getLuma(texture(u_tex, clamp(v_uv + vec2(u_texelSize.x * 2.0, 0.0), 0.0, 1.0)).rgb);
+  float l2U = getLuma(texture(u_tex, clamp(v_uv + vec2(0.0, u_texelSize.y * 2.0), 0.0, 1.0)).rgb);
+  float l2D = getLuma(texture(u_tex, clamp(v_uv - vec2(0.0, u_texelSize.y * 2.0), 0.0, 1.0)).rgb);
+  float blur2L = (centerL * 2.0 + l2L + l2R + l2U + l2D) / 6.0;
+
+  float detail1 = centerL - blurL;
+  float detail2 = centerL - blur2L;
+  // Slightly higher noise coring floor in flat dark shadows so noise isn't sharpened
+  float noiseGate = mix(0.005, 0.011, u_dimFactor * (1.0 - smoothstep(0.05, 0.40, centerL)));
+  float coring = smoothstep(noiseGate, noiseGate + 0.020, abs(detail1) + abs(detail2) * 0.4);
   float hiGuard = 1.0 - smoothstep(0.75, 0.96, centerL);
-  float sharpDelta = detail * 0.55 * coring * hiGuard;
+
+  float fineAmt = mix(0.55, 0.78, u_dimFactor);
+  float medAmt = mix(0.14, 0.30, u_dimFactor);
+  float sharpDelta = (detail1 * fineAmt + detail2 * medAmt) * coring * hiGuard;
 
   float tonedL = getLuma(toned);
   float scale = tonedL / max(centerL, 0.015);
@@ -844,6 +861,9 @@ export class WebGLProcessor {
         evRatiosFlat[i] = al.evRatio ?? 1.0;
       }
 
+      const avgLuma = alignmentResult.avgSceneLuma ?? 0.5;
+      const dimFactor = Math.max(0.0, Math.min(1.0, (0.42 - avgLuma) / 0.26));
+
       gl.uniform1i(gl.getUniformLocation(pFusion, 'u_frameCount'), frameCount);
       gl.uniform1i(gl.getUniformLocation(pFusion, 'u_refIndex'), Math.min(refIndex, frameCount - 1));
       gl.uniform2fv(gl.getUniformLocation(pFusion, 'u_offsets'), offsetsFlat);
@@ -851,6 +871,7 @@ export class WebGLProcessor {
       gl.uniform1fv(gl.getUniformLocation(pFusion, 'u_evRatios'), evRatiosFlat);
       gl.uniform2f(gl.getUniformLocation(pFusion, 'u_texelSize'), texelX, texelY);
       gl.uniform1f(gl.getUniformLocation(pFusion, 'u_nightMode'), isNight);
+      gl.uniform1f(gl.getUniformLocation(pFusion, 'u_dimFactor'), dimFactor);
       gl.uniform1f(
         gl.getUniformLocation(pFusion, 'u_hasEvBracket'),
         options.hardwareEvBracketed === false ? 0.0 : 1.0
@@ -865,15 +886,17 @@ export class WebGLProcessor {
       gl.uniform1i(gl.getUniformLocation(pDenoise, 'u_tex'), 0);
       gl.uniform2f(gl.getUniformLocation(pDenoise, 'u_texelSize'), texelX, texelY);
       gl.uniform1f(gl.getUniformLocation(pDenoise, 'u_nightMode'), isNight);
+      gl.uniform1f(gl.getUniformLocation(pDenoise, 'u_dimFactor'), dimFactor);
       this._drawQuad(pDenoise, rtB.fbo, width, height);
 
-      // PASS 3: Local Contrast (Clarity r=12px, 0.25) + Dehaze (0.03) + Unsharp (r=1.0px, 0.55) -> rtA
+      // PASS 3: Local Contrast (Clarity r=12px, 0.25) + Dehaze (0.03) + Dual-Scale Anti-Halo Sharpening -> rtA
       const pClarity = this.programs.claritySharpen;
       gl.useProgram(pClarity);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, rtB.tex);
       gl.uniform1i(gl.getUniformLocation(pClarity, 'u_tex'), 0);
       gl.uniform2f(gl.getUniformLocation(pClarity, 'u_texelSize'), texelX, texelY);
+      gl.uniform1f(gl.getUniformLocation(pClarity, 'u_dimFactor'), dimFactor);
       this._drawQuad(pClarity, rtA.fbo, width, height);
 
       // PASS 4: Flagship Color Science Profile -> rtB

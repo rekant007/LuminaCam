@@ -177,21 +177,40 @@ function median(values) {
   return sorted.length % 2 !== 0 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) * 0.5;
 }
 
+function computeSharpness(buf, w, h, mean) {
+  let grad = 0;
+  let samples = 0;
+  const xStart = Math.floor(w * 0.15);
+  const xEnd = Math.floor(w * 0.85);
+  const yStart = Math.floor(h * 0.15);
+  const yEnd = Math.floor(h * 0.85);
+  for (let y = yStart; y < yEnd; y += 2) {
+    const row = y * w;
+    for (let x = xStart; x < xEnd; x += 2) {
+      const gx = Math.abs(buf[row + x + 1] - buf[row + x - 1]);
+      const gy = Math.abs(buf[row + w + x] - buf[row - w + x]);
+      grad += gx + gy;
+      samples++;
+    }
+  }
+  return grad / (Math.max(1, samples) * Math.max(14, mean));
+}
+
 export function alignFrames(bitmaps, options = {}) {
   const count = bitmaps.length;
   const maxShift = options.maxShift ?? 48;
-  const referenceIndex = options.referenceIndex ?? Math.floor(count / 2);
 
-  if (count === 0) return { referenceIndex: 0, alignments: [] };
+  if (count === 0) return { referenceIndex: 0, avgSceneLuma: 0.5, alignments: [] };
   if (count === 1) {
     return {
       referenceIndex: 0,
+      avgSceneLuma: 0.5,
       alignments: [{ dx: 0, dy: 0, weight: 1.0, evRatio: 1.0, mad: 0, rejected: false }],
     };
   }
 
-  const width = bitmaps[referenceIndex].width;
-  const height = bitmaps[referenceIndex].height;
+  const width = bitmaps[0].width;
+  const height = bitmaps[0].height;
   const maxDim = Math.max(width, height);
 
   // Single compact proxy downscale (max 320px): 1 getImageData readback per frame
@@ -216,7 +235,28 @@ export function alignFrames(bitmaps, options = {}) {
     return s / Math.max(1, buf.length);
   };
   const means = lumaBuffers.map(meanOf);
+  const sharpnesses = lumaBuffers.map((buf, idx) => computeSharpness(buf, proxyW, proxyH, means[idx]));
+
+  // Lucky Imaging: choose the sharpest frame when exposures are similar, or keep middle EV unless clearly soft
+  const midIdx = Math.floor(count / 2);
+  let referenceIndex = options.referenceIndex ?? midIdx;
+  if (options.referenceIndex === undefined) {
+    const minMean = Math.max(1, Math.min(...means));
+    const maxMean = Math.max(...means);
+    const sameExposure = maxMean / minMean < 1.25;
+    if (sameExposure) {
+      let bestSharp = -1;
+      for (let i = 0; i < count; i++) {
+        if (sharpnesses[i] > bestSharp) {
+          bestSharp = sharpnesses[i];
+          referenceIndex = i;
+        }
+      }
+    }
+  }
+
   const refMean = Math.max(8, means[referenceIndex]);
+  const refSharp = Math.max(0.01, sharpnesses[referenceIndex]);
 
   const refBuf = lumaBuffers[referenceIndex];
   const allPatches = PATCH_POSITIONS.map(([rx, ry]) => {
@@ -277,8 +317,11 @@ export function alignFrames(bitmaps, options = {}) {
     const medDx = Math.max(-maxShift, Math.min(maxShift, median(dxs)));
     const medDy = Math.max(-maxShift, Math.min(maxShift, median(dys)));
     const medMad = median(mads);
-    const rejected = medMad > 1.25;
-    const weight = rejected ? 0.0 : Math.max(0.25, Math.min(1.0, 1.25 - medMad * 0.65));
+    const sharpRatio = Math.max(0.35, Math.min(1.15, sharpnesses[idx] / refSharp));
+    const rejected = medMad > 1.25 || sharpRatio < 0.55;
+    const weight = rejected
+      ? 0.0
+      : Math.max(0.2, Math.min(1.0, (1.25 - medMad * 0.65) * sharpRatio));
 
     return {
       dx: Number(medDx.toFixed(2)),
@@ -290,5 +333,9 @@ export function alignFrames(bitmaps, options = {}) {
     };
   });
 
-  return { referenceIndex, alignments };
+  return {
+    referenceIndex,
+    avgSceneLuma: Number((refMean / 255).toFixed(3)),
+    alignments,
+  };
 }

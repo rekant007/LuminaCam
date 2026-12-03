@@ -7,7 +7,8 @@
  */
 
 const HDR_BRACKET_EV = [-1.2, 0.0, 1.2];
-const NIGHT_BRACKET_EV = [-1.5, -0.5, 0.5, 1.5];
+// Night Sight biases toward brighter frames (-0.6 to +1.4 EV) so dim rooms collect clean photons
+const NIGHT_BRACKET_EV = [-0.6, 0.0, 0.7, 1.4];
 
 const MAX_CAPTURE_W = 1920;
 const MAX_CAPTURE_H = 1440;
