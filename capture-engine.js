@@ -428,7 +428,7 @@ export class CameraEngine {
         const blob = await this.imageCapture.takePhoto(
           Object.keys(photoSettings).length ? photoSettings : undefined
         );
-        if (performance.now() - t0 > 450) {
+        if (performance.now() - t0 > 250) {
           this.preferFastVideoBurst = true;
         }
         const rawBmp = await createImageBitmap(blob);

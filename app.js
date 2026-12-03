@@ -408,7 +408,7 @@ async function handleCapture() {
     setProgressRings(0.86);
     await yieldThread(15);
 
-    const alignmentResult = alignFrames(burst.bitmaps, { maxShift: 15 });
+    const alignmentResult = alignFrames(burst.bitmaps, { maxShift: 48 });
 
     let maskSource = null;
     if (state.mode === 'portrait') {

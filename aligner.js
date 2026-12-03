@@ -179,14 +179,14 @@ function median(values) {
 
 export function alignFrames(bitmaps, options = {}) {
   const count = bitmaps.length;
-  const maxShift = options.maxShift ?? 15;
+  const maxShift = options.maxShift ?? 48;
   const referenceIndex = options.referenceIndex ?? Math.floor(count / 2);
 
   if (count === 0) return { referenceIndex: 0, alignments: [] };
   if (count === 1) {
     return {
       referenceIndex: 0,
-      alignments: [{ dx: 0, dy: 0, weight: 1.0, mad: 0, rejected: false }],
+      alignments: [{ dx: 0, dy: 0, weight: 1.0, evRatio: 1.0, mad: 0, rejected: false }],
     };
   }
 
@@ -198,7 +198,7 @@ export function alignFrames(bitmaps, options = {}) {
   const proxyScale = Math.max(1, maxDim / 320);
   const proxyW = Math.max(64, Math.round(width / proxyScale));
   const proxyH = Math.max(64, Math.round(height / proxyScale));
-  const searchR = Math.max(2, Math.ceil(maxShift / proxyScale));
+  const searchR = Math.max(4, Math.min(Math.floor(Math.min(proxyW, proxyH) * 0.22), Math.ceil(maxShift / proxyScale)));
   const winW = Math.min(28, Math.floor(Math.min(proxyW, proxyH) * 0.35));
 
   const canvas = document.createElement('canvas');
@@ -209,6 +209,14 @@ export function alignFrames(bitmaps, options = {}) {
   const lumaBuffers = bitmaps.map((bmp) => extractLumaBuffer(ctx, bmp, proxyW, proxyH));
   canvas.width = 0;
   canvas.height = 0;
+
+  const meanOf = (buf) => {
+    let s = 0;
+    for (let i = 0; i < buf.length; i++) s += buf[i];
+    return s / Math.max(1, buf.length);
+  };
+  const means = lumaBuffers.map(meanOf);
+  const refMean = Math.max(8, means[referenceIndex]);
 
   const refBuf = lumaBuffers[referenceIndex];
   const allPatches = PATCH_POSITIONS.map(([rx, ry]) => {
@@ -236,9 +244,10 @@ export function alignFrames(bitmaps, options = {}) {
 
   const alignments = bitmaps.map((_, idx) => {
     if (idx === referenceIndex) {
-      return { dx: 0, dy: 0, weight: 1.0, mad: 0, rejected: false };
+      return { dx: 0, dy: 0, weight: 1.0, evRatio: 1.0, mad: 0, rejected: false };
     }
 
+    const evRatio = Math.max(0.25, Math.min(3.5, means[idx] / refMean));
     const curBuf = lumaBuffers[idx];
     const dxs = [];
     const dys = [];
@@ -262,19 +271,20 @@ export function alignFrames(bitmaps, options = {}) {
     }
 
     if (dxs.length === 0) {
-      return { dx: 0, dy: 0, weight: 0.85, mad: 0.5, rejected: false };
+      return { dx: 0, dy: 0, weight: 0.85, evRatio, mad: 0.5, rejected: false };
     }
 
     const medDx = Math.max(-maxShift, Math.min(maxShift, median(dxs)));
     const medDy = Math.max(-maxShift, Math.min(maxShift, median(dys)));
     const medMad = median(mads);
-    const rejected = medMad > 1.35;
+    const rejected = medMad > 1.25;
     const weight = rejected ? 0.0 : Math.max(0.25, Math.min(1.0, 1.25 - medMad * 0.65));
 
     return {
       dx: Number(medDx.toFixed(2)),
       dy: Number(medDy.toFixed(2)),
       weight: Number(weight.toFixed(3)),
+      evRatio: Number(evRatio.toFixed(3)),
       mad: Number(medMad.toFixed(3)),
       rejected,
     };

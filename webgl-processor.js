@@ -41,6 +41,7 @@ uniform int u_frameCount;
 uniform int u_refIndex;
 uniform vec2 u_offsets[6];
 uniform float u_weights[6];
+uniform float u_evRatios[6];
 uniform vec2 u_texelSize;
 uniform float u_nightMode;
 uniform float u_hasEvBracket;
@@ -115,11 +116,27 @@ void main() {
     vec3 diff = smoothRgb - vec3(targetMid);
     vec3 exp3 = exp(-(diff * diff) / (2.0 * sigmaExp * sigmaExp));
     float exposedness = exp3.r * exp3.g * exp3.b + 0.002;
-    float ghostGuard = (i == u_refIndex) ? 1.0 : mix(0.35, 1.0, exp(-lumaDelta * lumaDelta * 3.5));
+
+    // Exposure-compensated ghost rejection: drops moved/rotated pixels cleanly to 0.0
+    float evR = max(u_evRatios[i], 0.25);
+    float expectedL = clamp(
+      mix(refLuma * evR, pow(max(refLuma, 0.001), 1.0 / clamp(evR, 0.4, 2.5)), 0.5),
+      0.0,
+      1.0
+    );
+    float mismatch = abs(luma - expectedL);
+    float hiRec = step(0.86, refLuma) * step(luma, refLuma) * step(evR, 0.92);
+    float shRec = step(refLuma, 0.12) * step(refLuma, luma) * step(1.08, evR);
+    float isHdrRecovery = max(hiRec, shRec);
+    float ghostGuard = (i == u_refIndex)
+      ? 1.0
+      : mix(1.0 - smoothstep(0.11, 0.24, mismatch), 1.0, isHdrRecovery);
+
     float wMertens = pow(contrast, 0.25) * pow(sat, 0.45) * pow(exposedness, 1.15) * ghostGuard;
 
-    // Temporal noise-reduction fallback for same-exposure bursts
-    float wTemporal = (i == u_refIndex) ? 1.0 : exp(-(lumaDelta * lumaDelta) / 0.014);
+    // Temporal noise-reduction fallback for same-exposure bursts (strictly rejects moved ghosts)
+    float temporalReject = 1.0 - smoothstep(0.08, 0.18, lumaDelta);
+    float wTemporal = (i == u_refIndex) ? 1.0 : exp(-(lumaDelta * lumaDelta) / 0.012) * temporalReject;
 
     float w = mix(wTemporal, wMertens, isTrueBracket) * alignW;
     accum += rgb * w;
@@ -818,17 +835,20 @@ export class WebGLProcessor {
 
       const offsetsFlat = new Float32Array(12);
       const weightsFlat = new Float32Array(6);
+      const evRatiosFlat = new Float32Array(6);
       for (let i = 0; i < frameCount; i++) {
-        const al = alignmentResult.alignments[i] || { dx: 0, dy: 0, weight: 1.0 };
+        const al = alignmentResult.alignments[i] || { dx: 0, dy: 0, weight: 1.0, evRatio: 1.0 };
         offsetsFlat[i * 2] = al.dx * texelX;
         offsetsFlat[i * 2 + 1] = al.dy * texelY;
         weightsFlat[i] = al.weight;
+        evRatiosFlat[i] = al.evRatio ?? 1.0;
       }
 
       gl.uniform1i(gl.getUniformLocation(pFusion, 'u_frameCount'), frameCount);
       gl.uniform1i(gl.getUniformLocation(pFusion, 'u_refIndex'), Math.min(refIndex, frameCount - 1));
       gl.uniform2fv(gl.getUniformLocation(pFusion, 'u_offsets'), offsetsFlat);
       gl.uniform1fv(gl.getUniformLocation(pFusion, 'u_weights'), weightsFlat);
+      gl.uniform1fv(gl.getUniformLocation(pFusion, 'u_evRatios'), evRatiosFlat);
       gl.uniform2f(gl.getUniformLocation(pFusion, 'u_texelSize'), texelX, texelY);
       gl.uniform1f(gl.getUniformLocation(pFusion, 'u_nightMode'), isNight);
       gl.uniform1f(

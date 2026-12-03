@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'luminacam-v12';
+const CACHE_VERSION = 'luminacam-v13';
 const APP_SHELL = [
   './',
   './index.html',
@@ -37,37 +37,44 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
 
-  // App shell navigation fallback only for HTML/root routes (never .json or .js)
+  // Never serve sw.js itself from cache
+  if (url.origin === self.location.origin && url.pathname.endsWith('/sw.js')) {
+    return;
+  }
+
+  // HTML navigation: network-first with instant offline cache fallback
   const isHtmlNav =
     request.mode === 'navigate' &&
     (url.pathname === '/' || url.pathname.endsWith('/') || url.pathname.endsWith('.html'));
 
   if (isHtmlNav) {
     event.respondWith(
-      caches.match('./index.html').then((cached) => cached || fetch(request))
+      fetch(request)
+        .then((res) => {
+          if (res && res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE_VERSION).then((cache) => cache.put('./index.html', copy));
+          }
+          return res;
+        })
+        .catch(() => caches.match('./index.html'))
     );
     return;
   }
 
-  // Never serve sw.js itself from cache
-  if (url.origin === self.location.origin && url.pathname.endsWith('/sw.js')) {
-    return;
-  }
-
-  // Same-origin: Cache-first for offline reliability
+  // Same-origin JS/CSS/manifest/icons: network-first when online so deployments update immediately,
+  // with full offline cache fallback when offline
   if (url.origin === self.location.origin) {
     event.respondWith(
-      caches.match(request, { ignoreSearch: true }).then(
-        (cached) =>
-          cached ||
-          fetch(request).then((res) => {
-            if (res && res.ok) {
-              const copy = res.clone();
-              caches.open(CACHE_VERSION).then((cache) => cache.put(request, copy));
-            }
-            return res;
-          })
-      )
+      fetch(request)
+        .then((res) => {
+          if (res && res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE_VERSION).then((cache) => cache.put(request, copy));
+          }
+          return res;
+        })
+        .catch(() => caches.match(request, { ignoreSearch: true }))
     );
     return;
   }
