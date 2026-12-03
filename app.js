@@ -277,6 +277,9 @@ function setMode(mode) {
   els.btnScreenFlash.classList.toggle('hidden', mode !== 'night');
   els.portraitBar.classList.toggle('hidden', mode !== 'portrait');
   els.proDrawer.classList.toggle('hidden', mode !== 'pro');
+  if (mode === 'portrait' && !camera.isMock && navigator.onLine) {
+    segmenter.preload();
+  }
 }
 
 function setProfile(profile) {

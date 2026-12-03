@@ -144,7 +144,8 @@ export class CameraEngine {
     const isLowMem =
       (typeof navigator.deviceMemory === 'number' && navigator.deviceMemory <= 4) ||
       /Android|Mobi/i.test(navigator.userAgent);
-    this.maxCaptureDim = isLowMem ? 1600 : 2048;
+    this.maxCaptureDim = isLowMem ? 1280 : 1920;
+    this.preferFastVideoBurst = false;
 
     // 640x480 internal preview buffer (used for Mock mode; live mode uploads <video> directly)
     this.previewBuffer = document.createElement('canvas');
@@ -157,6 +158,7 @@ export class CameraEngine {
     this.stop();
     this.facingMode = facingMode;
     this.isMock = false;
+    this.preferFastVideoBurst = false;
 
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error('Camera API unavailable in this browser.');
@@ -402,33 +404,20 @@ export class CameraEngine {
     return resized;
   }
 
-  async _captureSingleFrame() {
-    // Primary path: ImageCapture.takePhoto() capped to 4GB-RAM-safe resolution
-    if (this.imageCapture) {
-      try {
-        const photoSettings = {};
-        if (this.photoMaxSize) {
-          const maxDim = Math.max(this.photoMaxSize.width, this.photoMaxSize.height);
-          const scale = maxDim > this.maxCaptureDim ? this.maxCaptureDim / maxDim : 1;
-          photoSettings.imageWidth = Math.round(this.photoMaxSize.width * scale);
-          photoSettings.imageHeight = Math.round(this.photoMaxSize.height * scale);
-        }
-        const blob = await this.imageCapture.takePhoto(
-          Object.keys(photoSettings).length ? photoSettings : undefined
-        );
-        const rawBmp = await createImageBitmap(blob);
-        return await this._clampBitmapSize(rawBmp);
-      } catch {
-        // Fall back to high-res video frame capture if takePhoto fails
-      }
-    }
-
-    // Fallback path: draw full-res <video> frame onto offscreen canvas
+  async _captureFastVideoFrame() {
     const vw = this.videoEl.videoWidth || 1280;
     const vh = this.videoEl.videoHeight || 720;
     const scale = Math.max(vw, vh) > this.maxCaptureDim ? this.maxCaptureDim / Math.max(vw, vh) : 1;
     const cw = Math.round(vw * scale);
     const ch = Math.round(vh * scale);
+    // createImageBitmap(videoEl) directly on GPU when no resize needed (near-zero ms)
+    if (scale === 1 && typeof createImageBitmap === 'function') {
+      try {
+        return await createImageBitmap(this.videoEl);
+      } catch {
+        // Fall through to canvas
+      }
+    }
     const canvas = document.createElement('canvas');
     canvas.width = cw;
     canvas.height = ch;
@@ -440,8 +429,42 @@ export class CameraEngine {
     return bitmap;
   }
 
+  async _captureSingleFrame() {
+    if (this.preferFastVideoBurst) {
+      return await this._captureFastVideoFrame();
+    }
+
+    // Primary path: ImageCapture.takePhoto() with automatic switch to fast video burst if HAL is slow (>450ms)
+    if (this.imageCapture) {
+      try {
+        const t0 = performance.now();
+        const photoSettings = {};
+        if (this.photoMaxSize) {
+          const maxDim = Math.max(this.photoMaxSize.width, this.photoMaxSize.height);
+          const scale = maxDim > this.maxCaptureDim ? this.maxCaptureDim / maxDim : 1;
+          photoSettings.imageWidth = Math.round(this.photoMaxSize.width * scale);
+          photoSettings.imageHeight = Math.round(this.photoMaxSize.height * scale);
+        }
+        const blob = await this.imageCapture.takePhoto(
+          Object.keys(photoSettings).length ? photoSettings : undefined
+        );
+        const elapsed = performance.now() - t0;
+        if (elapsed > 450) {
+          // Camera2 HAL takePhoto is slow on this device; use instant video frames for remaining burst
+          this.preferFastVideoBurst = true;
+        }
+        const rawBmp = await createImageBitmap(blob);
+        return await this._clampBitmapSize(rawBmp);
+      } catch {
+        this.preferFastVideoBurst = true;
+      }
+    }
+
+    return await this._captureFastVideoFrame();
+  }
+
   /**
-   * Smart Focus Lock + 350ms Hand Stabilization + 4/6-Frame Bracketed Burst.
+   * Smart Focus Lock + 350ms Hand Stabilization + Rapid 4/6-Frame Burst.
    */
   async captureBurst({ mode = 'hdr', proValues = {}, onProgress = () => {} } = {}) {
     if (this.isMock) {
@@ -452,43 +475,38 @@ export class CameraEngine {
     const prevSettings = typeof this.track?.getSettings === 'function' ? this.track.getSettings() : {};
     const evSteps = mode === 'night' ? NIGHT_BRACKET_EV : HDR_BRACKET_EV;
 
-    // 1. Focus Lock (single-shot)
+    // 1. Focus Lock (non-blocking if slow) + 350ms Hand Stabilization Wait
     onProgress({ stage: 'focus', progress: 0.1, label: 'Locking focus…' });
     if (this.track && Array.isArray(caps.focusMode) && caps.focusMode.includes('single-shot')) {
-      try {
-        if (!(mode === 'pro' && caps.focusDistance)) {
-          await this.track.applyConstraints({ advanced: [{ focusMode: 'single-shot' }] });
-        }
-      } catch {
-        // Continue if device declines focus lock
+      if (!(mode === 'pro' && caps.focusDistance)) {
+        this.track.applyConstraints({ advanced: [{ focusMode: 'single-shot' }] }).catch(() => {});
       }
     }
 
-    // 2. 350ms Hand Stabilization Wait
     const stabilizeMs = 350;
-    const steps = 7;
+    const steps = 5;
     for (let s = 1; s <= steps; s++) {
       onProgress({
         stage: 'stabilize',
         progress: 0.1 + (s / steps) * 0.35,
-        label: 'Hold steady — stabilizing (350ms)…',
+        label: 'Hold steady…',
       });
       await sleep(stabilizeMs / steps);
     }
 
     const bitmaps = [];
-    const hasEv = !!caps.exposureCompensation;
-    const baseEv = mode === 'pro' && hasEv ? (proValues.ev ?? 0) : 0;
+    const hasEv = !!caps.exposureCompensation && !this.preferFastVideoBurst;
+    const baseEv = mode === 'pro' && caps.exposureCompensation ? (proValues.ev ?? 0) : 0;
 
     try {
       for (let i = 0; i < evSteps.length; i++) {
         onProgress({
           stage: 'capture',
           progress: 0.45 + ((i + 1) / evSteps.length) * 0.4,
-          label: `Capturing frame ${i + 1}/${evSteps.length}…`,
+          label: `Capturing ${i + 1}/${evSteps.length}…`,
         });
 
-        if (this.track && hasEv) {
+        if (this.track && hasEv && !this.preferFastVideoBurst) {
           const targetEv = quantize(
             baseEv + evSteps[i],
             caps.exposureCompensation.min,
@@ -499,12 +517,13 @@ export class CameraEngine {
             await this.track.applyConstraints({
               advanced: [{ exposureCompensation: targetEv }],
             });
-            await sleep(75);
+            await sleep(35);
           } catch {
             // Proceed with rapid burst if EV step fails
           }
         } else if (i > 0) {
-          await sleep(40);
+          // Space rapid video frames by 34ms (~1 frame interval) for distinct samples
+          await sleep(34);
         }
 
         const bmp = await this._captureSingleFrame();
@@ -514,7 +533,7 @@ export class CameraEngine {
       return {
         bitmaps,
         evSteps,
-        hardwareEvBracketed: hasEv,
+        hardwareEvBracketed: hasEv && !this.preferFastVideoBurst,
         isMock: false,
       };
     } catch (err) {
@@ -528,19 +547,15 @@ export class CameraEngine {
       throw err;
     } finally {
       if (this.track) {
-        try {
-          const restore = {};
-          if (hasEv && prevSettings.exposureCompensation !== undefined) {
-            restore.exposureCompensation = prevSettings.exposureCompensation;
-          }
-          if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous') && mode !== 'pro') {
-            restore.focusMode = 'continuous';
-          }
-          if (Object.keys(restore).length) {
-            await this.track.applyConstraints({ advanced: [restore] });
-          }
-        } catch {
-          // Ignore restore errors
+        const restore = {};
+        if (caps.exposureCompensation && prevSettings.exposureCompensation !== undefined) {
+          restore.exposureCompensation = prevSettings.exposureCompensation;
+        }
+        if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous') && mode !== 'pro') {
+          restore.focusMode = 'continuous';
+        }
+        if (Object.keys(restore).length) {
+          this.track.applyConstraints({ advanced: [restore] }).catch(() => {});
         }
       }
     }

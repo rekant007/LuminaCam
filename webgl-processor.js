@@ -841,18 +841,19 @@ export class WebGLProcessor {
     let maskTex = null;
 
     try {
-      // Export raw reference frame (cropped cleanly to zoom so Before/After align 1:1)
+      // Export raw reference frame (capped at 960px for fast Before preview & Proof export)
+      const rawScale = Math.min(1, 960 / Math.max(width, height));
       const rawCanvas = document.createElement('canvas');
-      rawCanvas.width = width;
-      rawCanvas.height = height;
+      rawCanvas.width = Math.round(width * rawScale);
+      rawCanvas.height = Math.round(height * rawScale);
       const rawCtx = rawCanvas.getContext('2d');
       const cropW = width / zoom;
       const cropH = height / zoom;
       const cropX = (width - cropW) * 0.5;
       const cropY = (height - cropH) * 0.5;
-      rawCtx.drawImage(refBitmap, cropX, cropY, cropW, cropH, 0, 0, width, height);
+      rawCtx.drawImage(refBitmap, cropX, cropY, cropW, cropH, 0, 0, rawCanvas.width, rawCanvas.height);
       const beforeBlobPromise = new Promise((resolve) =>
-        rawCanvas.toBlob((b) => resolve(b), 'image/jpeg', 0.92)
+        rawCanvas.toBlob((b) => resolve(b), 'image/jpeg', 0.85)
       );
 
       // Upload burst frames as WebGL2 textures

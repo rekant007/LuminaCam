@@ -61,16 +61,22 @@ export class PortraitSegmenter {
     return this._loadingPromise;
   }
 
+  preload() {
+    this._ensureMediaPipe().catch(() => {});
+  }
+
   /**
    * Generates a grayscale/RGBA foreground mask canvas (foreground=255, background=0)
-   * matching the target aspect ratio at lightweight resolution (max 512px) to save RAM.
+   * matching the target aspect ratio at lightweight resolution (max 256px) to save RAM.
+   * Never stalls shutter capture waiting for CDN downloads: uses instant local mask if
+   * MediaPipe is not already warm.
    *
    * @param {ImageBitmap} refBitmap
    * @param {{ preferFallback?: boolean }} options
    * @returns {Promise<{ maskCanvas: HTMLCanvasElement, source: 'mediapipe' | 'fallback' }>}
    */
   async segment(refBitmap, options = {}) {
-    const maxMaskDim = 384;
+    const maxMaskDim = 256;
     const scale = Math.min(1, maxMaskDim / Math.max(refBitmap.width, refBitmap.height));
     const mw = Math.max(64, Math.round(refBitmap.width * scale));
     const mh = Math.max(64, Math.round(refBitmap.height * scale));
@@ -86,34 +92,34 @@ export class PortraitSegmenter {
     maskCanvas.height = mh;
     const maskCtx = maskCanvas.getContext('2d');
 
-    if (!options.preferFallback) {
-      const seg = await this._ensureMediaPipe();
-      if (seg) {
-        try {
-          const results = await new Promise((resolve, reject) => {
-            const timer = setTimeout(() => reject(new Error('MediaPipe inference timeout')), 5000);
-            seg.onResults((res) => {
-              clearTimeout(timer);
-              resolve(res);
-            });
-            seg.send({ image: inputCanvas }).catch((err) => {
-              clearTimeout(timer);
-              reject(err);
-            });
+    if (!options.preferFallback && this._segmenter) {
+      try {
+        const results = await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('MediaPipe inference timeout')), 2200);
+          this._segmenter.onResults((res) => {
+            clearTimeout(timer);
+            resolve(res);
           });
+          this._segmenter.send({ image: inputCanvas }).catch((err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+        });
 
-          if (results?.segmentationMask) {
-            maskCtx.filter = 'blur(2.5px)';
-            maskCtx.drawImage(results.segmentationMask, 0, 0, mw, mh);
-            maskCtx.filter = 'none';
-            inputCanvas.width = 0;
-            inputCanvas.height = 0;
-            return { maskCanvas, source: 'mediapipe' };
-          }
-        } catch {
-          // Fall through cleanly to offline portrait mask
+        if (results?.segmentationMask) {
+          maskCtx.filter = 'blur(2px)';
+          maskCtx.drawImage(results.segmentationMask, 0, 0, mw, mh);
+          maskCtx.filter = 'none';
+          inputCanvas.width = 0;
+          inputCanvas.height = 0;
+          return { maskCanvas, source: 'mediapipe' };
         }
+      } catch {
+        // Fall through cleanly to instant local portrait mask
       }
+    } else if (!options.preferFallback) {
+      // Warm MediaPipe in background for next shot without blocking current capture
+      this.preload();
     }
 
     // Offline / Fallback portrait mask: combines central subject silhouette + skin-hue & edge saliency
