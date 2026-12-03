@@ -170,23 +170,28 @@ body {
   touch-action: pan-y;
 }
 
-/* Native hardware video layer (zero JS/WebGL overhead in default 1x Pixel True live view) */
-.preview-decoder {
+/* Native hardware video layer (locked 60fps with lightweight CSS color/zoom filters) */
+.preview-decoder,
+.preview-filtered,
+.live-canvas {
   width: 100%;
   max-width: 640px;
   height: 100%;
   object-fit: cover;
   display: block;
+  transform-origin: center center;
+}
+
+.preview-filtered {
+  position: absolute;
+  inset: 0;
+  clip-path: inset(0 0 0 50%);
+  pointer-events: none;
 }
 
 .live-canvas {
   position: absolute;
   inset: 0;
-  width: 100%;
-  max-width: 640px;
-  height: 100%;
-  object-fit: cover;
-  display: block;
 }
 
 /* Composition Grid */

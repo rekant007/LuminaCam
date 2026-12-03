@@ -1,10 +1,14 @@
 import { CameraEngine } from './capture-engine.js';
 import { alignFrames } from './aligner.js';
-import { WebGLProcessor, LiveViewfinderGL } from './webgl-processor.js';
+import { WebGLProcessor } from './webgl-processor.js';
 import { PortraitSegmenter } from './portrait-segmenter.js';
 
 const SHUTTER_CIRCUMFERENCE = 238.76;
 const RETICLE_CIRCUMFERENCE = 213.6;
+
+function yieldThread(ms = 15) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 const state = {
   mode: 'hdr',
@@ -27,14 +31,15 @@ const state = {
   lastGpuMs: null,
   splitPct: 50,
   deferredInstallPrompt: null,
-  previewRaf: null,
+  hudRaf: null,
   fpsFrames: 0,
   fpsLastTs: performance.now(),
-  currentFps: 0,
+  currentFps: 60,
 };
 
 const els = {
   preview: document.getElementById('preview'),
+  previewFiltered: document.getElementById('preview-filtered'),
   liveCanvas: document.getElementById('live-canvas'),
   viewfinderFrame: document.getElementById('viewfinder-frame'),
   btnLiveSplit: document.getElementById('btn-live-split'),
@@ -92,7 +97,6 @@ const els = {
 const camera = new CameraEngine(els.preview);
 const segmenter = new PortraitSegmenter();
 let processor = null;
-let liveViewfinder = null;
 
 function showToast(msg, durationMs = 2200) {
   els.statusToast.textContent = msg;
@@ -111,6 +115,66 @@ function setProgressRings(fraction) {
   els.reticleProgress.style.strokeDashoffset = String(RETICLE_CIRCUMFERENCE * (1 - f));
 }
 
+function getLiveCssFilter() {
+  let base = 'contrast(1.05) saturate(1.08) brightness(1.02)';
+  if (state.profile === 'leica') {
+    base = 'contrast(1.18) saturate(0.94) brightness(0.98)';
+  } else if (state.profile === 'vivid') {
+    base = 'contrast(1.08) saturate(1.26) brightness(1.04)';
+  }
+
+  if (state.mode === 'pro') {
+    if (!state.hwCaps?.exposureCompensation?.supported && Math.abs(state.proValues.ev) > 0.05) {
+      const b = Math.max(0.5, Math.min(1.6, 1 + state.proValues.ev * 0.25));
+      base += ` brightness(${b.toFixed(2)})`;
+    }
+    if (!state.hwCaps?.colorTemperature?.supported && state.proValues.wb > 5600) {
+      const sepia = Math.min(0.28, (state.proValues.wb - 5500) / 7000);
+      base += ` sepia(${sepia.toFixed(2)})`;
+    }
+  }
+  return base;
+}
+
+/**
+ * Applies zero-lag CSS color filters and zoom transform to the native <video> viewfinder.
+ */
+function applyViewfinderStyles() {
+  const filterStr = getLiveCssFilter();
+  const scaleStr = `scale(${state.zoom})`;
+
+  if (camera.isMock) {
+    els.preview.classList.add('hidden');
+    els.previewFiltered.classList.add('hidden');
+    els.liveCanvas.classList.remove('hidden');
+    els.liveCanvas.style.transform = scaleStr;
+    els.liveCanvas.style.filter = state.liveSplit ? 'none' : filterStr;
+    return;
+  }
+
+  els.liveCanvas.classList.add('hidden');
+  els.preview.classList.remove('hidden');
+  els.preview.style.transform = scaleStr;
+
+  if (state.liveSplit) {
+    els.preview.style.filter = 'none';
+    if (els.previewFiltered.srcObject !== camera.stream) {
+      els.previewFiltered.srcObject = camera.stream;
+      els.previewFiltered.play().catch(() => {});
+    }
+    els.previewFiltered.classList.remove('hidden');
+    els.previewFiltered.style.transform = scaleStr;
+    els.previewFiltered.style.filter = filterStr;
+    els.previewFiltered.style.clipPath = `inset(0 0 0 ${Math.round(state.liveSplitPos * 100)}%)`;
+  } else {
+    els.preview.style.filter = filterStr;
+    els.previewFiltered.classList.add('hidden');
+    if (els.previewFiltered.srcObject) {
+      els.previewFiltered.srcObject = null;
+    }
+  }
+}
+
 function updateTestHud() {
   if (!state.hudVisible) return;
   els.hudFps.textContent = String(state.currentFps);
@@ -120,61 +184,22 @@ function updateTestHud() {
   }
   const mem = performance?.memory;
   if (mem?.usedJSHeapSize) {
-    const mb = (mem.usedJSHeapSize / (1024 * 1024)).toFixed(1);
-    els.hudHeap.textContent = `${mb} MB`;
+    els.hudHeap.textContent = `${(mem.usedJSHeapSize / (1024 * 1024)).toFixed(1)} MB`;
   } else {
     els.hudHeap.textContent = 'N/A';
   }
 }
 
-function needsWebGLPreview() {
-  if (camera.isMock || state.liveSplit || state.zoom > 1.01 || state.profile !== 'pixel') {
-    return true;
-  }
-  if (state.mode === 'pro') {
-    const swEv = !state.hwCaps?.exposureCompensation?.supported && Math.abs(state.proValues.ev) > 0.05;
-    const swWb =
-      !state.hwCaps?.colorTemperature?.supported && Math.abs(state.proValues.wb - 5500) > 50;
-    if (swEv || swWb) return true;
-  }
-  return false;
-}
+function startHudMeter() {
+  if (state.hudRaf || !state.hudVisible) return;
+  state.fpsFrames = 0;
+  state.fpsLastTs = performance.now();
 
-function startPreviewLoop() {
-  if (state.previewRaf) cancelAnimationFrame(state.previewRaf);
-  let lastRenderTs = 0;
-
-  const tick = (now) => {
-    state.previewRaf = requestAnimationFrame(tick);
-
-    // Pause viewfinder rendering completely when modal is open, capturing, or tab hidden
-    const modalOpen = !els.compareModal.classList.contains('hidden');
-    if (document.hidden || modalOpen || state.busy) {
+  const measure = (now) => {
+    if (!state.hudVisible) {
+      state.hudRaf = null;
       return;
     }
-
-    const useWebGL = needsWebGLPreview();
-    els.liveCanvas.classList.toggle('hidden', !useWebGL);
-
-    // Throttle WebGL preview uploads to ~30fps to prevent 4GB RAM Android thermal/GPU lag
-    if (useWebGL && now - lastRenderTs >= 32) {
-      lastRenderTs = now;
-      const src = camera.samplePreviewFrame(now);
-      if (src && liveViewfinder) {
-        const useSwEv = state.mode === 'pro' && !state.hwCaps?.exposureCompensation?.supported;
-        const useSwWb = state.mode === 'pro' && !state.hwCaps?.colorTemperature?.supported;
-
-        liveViewfinder.renderFrame(src, {
-          zoom: state.zoom,
-          profile: state.profile,
-          splitEnabled: state.liveSplit,
-          splitPos: state.liveSplitPos,
-          evAdjust: useSwEv ? state.proValues.ev * 0.65 : 0,
-          warmthAdjust: useSwWb ? (state.proValues.wb - 5500) / 2200 : 0,
-        });
-      }
-    }
-
     state.fpsFrames++;
     const elapsed = now - state.fpsLastTs;
     if (elapsed >= 500) {
@@ -183,9 +208,16 @@ function startPreviewLoop() {
       state.fpsLastTs = now;
       updateTestHud();
     }
+    state.hudRaf = requestAnimationFrame(measure);
   };
+  state.hudRaf = requestAnimationFrame(measure);
+}
 
-  state.previewRaf = requestAnimationFrame(tick);
+function stopHudMeter() {
+  if (state.hudRaf) {
+    cancelAnimationFrame(state.hudRaf);
+    state.hudRaf = null;
+  }
 }
 
 function syncProCapabilities(info) {
@@ -247,8 +279,10 @@ async function initCamera(preferMock = false) {
     const info = camera.enableMockMode();
     els.btnMockToggle.setAttribute('aria-pressed', 'true');
     els.mockLabel.textContent = 'Mock';
+    camera.drawMockPreview(els.liveCanvas);
     syncProCapabilities(info);
-    showToast('Mock Sensor Ready (640×480 preview)', 1800);
+    applyViewfinderStyles();
+    showToast('Mock Sensor Ready', 1800);
     return;
   }
 
@@ -257,15 +291,11 @@ async function initCamera(preferMock = false) {
     els.btnMockToggle.setAttribute('aria-pressed', 'false');
     els.mockLabel.textContent = 'Live';
     syncProCapabilities(info);
-    showToast(
-      info.hasImageCapture
-        ? `Sensor ${info.sensorWidth}×${info.sensorHeight} Ready`
-        : 'Live View Ready (Canvas Fallback)',
-      2000
-    );
+    applyViewfinderStyles();
+    showToast(`Live ${info.sensorWidth}×${info.sensorHeight}`, 1800);
   } catch {
     await initCamera(true);
-    showToast('No camera detected — Mock Sensor active', 2400);
+    showToast('No camera detected — Mock Sensor active', 2200);
   }
 }
 
@@ -280,6 +310,7 @@ function setMode(mode) {
   if (mode === 'portrait' && !camera.isMock && navigator.onLine) {
     segmenter.preload();
   }
+  applyViewfinderStyles();
 }
 
 function setProfile(profile) {
@@ -287,6 +318,7 @@ function setProfile(profile) {
   for (const btn of els.profileBtns) {
     btn.classList.toggle('active', btn.dataset.profile === profile);
   }
+  applyViewfinderStyles();
 }
 
 function setZoom(zoomVal) {
@@ -294,6 +326,7 @@ function setZoom(zoomVal) {
   for (const btn of els.zoomBtns) {
     btn.classList.toggle('active', Number(btn.dataset.zoom) === state.zoom);
   }
+  applyViewfinderStyles();
 }
 
 function updateLiveSplit(fraction) {
@@ -302,6 +335,7 @@ function updateLiveSplit(fraction) {
   const pct = Math.round(f * 100);
   els.liveSplitHandle.style.left = `${pct}%`;
   els.liveSplitHandle.setAttribute('aria-valuenow', String(pct));
+  applyViewfinderStyles();
 }
 
 function updateSplitSlider(pct) {
@@ -369,8 +403,11 @@ async function handleCapture() {
 
     els.screenFlash.classList.remove('active');
 
+    // Yield 15ms so UI stays responsive between burst capture and alignment
     showToast('Aligning burst (±15px)…', 0);
-    setProgressRings(0.88);
+    setProgressRings(0.86);
+    await yieldThread(15);
+
     const alignmentResult = alignFrames(burst.bitmaps, { maxShift: 15 });
 
     let maskSource = null;
@@ -382,8 +419,10 @@ async function handleCapture() {
       maskSource = seg.source;
     }
 
-    showToast('Running WebGL2 pipeline…', 0);
-    setProgressRings(0.96);
+    // Yield 15ms before heavy WebGL2 GPU execution so browser never triggers Page Unresponsive
+    showToast('Processing on WebGL2 GPU…', 0);
+    setProgressRings(0.95);
+    await yieldThread(15);
 
     const useSwEv = state.mode === 'pro' && !state.hwCaps?.exposureCompensation?.supported;
     const useSwWb = state.mode === 'pro' && !state.hwCaps?.colorTemperature?.supported;
@@ -428,7 +467,7 @@ async function handleCapture() {
     els.btnShutter.disabled = false;
     els.btnShutter.classList.remove('busy');
     els.focusReticle.classList.remove('active');
-    setTimeout(() => setProgressRings(0), 250);
+    setTimeout(() => setProgressRings(0), 220);
   }
 }
 
@@ -472,6 +511,7 @@ async function saveSideBySideProof() {
   const headerH = Math.max(54, Math.round(panelH * 0.075));
   const gap = 8;
 
+  // 1x pixel scaling (no devicePixelRatio multiplication)
   const canvas = document.createElement('canvas');
   canvas.width = panelW * 2 + gap;
   canvas.height = panelH + headerH;
@@ -538,7 +578,12 @@ function bindEvents() {
     state.hudVisible = !state.hudVisible;
     els.btnHudToggle.setAttribute('aria-pressed', String(state.hudVisible));
     els.testHud.classList.toggle('hidden', !state.hudVisible);
-    updateTestHud();
+    if (state.hudVisible) {
+      updateTestHud();
+      startHudMeter();
+    } else {
+      stopHudMeter();
+    }
   });
 
   els.btnScreenFlash.addEventListener('click', () => {
@@ -566,12 +611,12 @@ function bindEvents() {
     els.valBokeh.textContent = `f/${fStop}`;
   });
 
-  // Pro controls
   els.proEv.addEventListener('input', () => {
     const v = Number(els.proEv.value);
     state.proValues.ev = v;
     els.valEv.textContent = v >= 0 ? `+${v.toFixed(1)}` : v.toFixed(1);
     camera.applyProSetting('exposureCompensation', v);
+    applyViewfinderStyles();
   });
 
   els.proFocus.addEventListener('input', () => {
@@ -587,6 +632,7 @@ function bindEvents() {
     state.proValues.wb = v;
     els.valWb.textContent = `${Math.round(v)}K`;
     camera.applyProSetting('colorTemperature', v);
+    applyViewfinderStyles();
   });
 
   els.btnShutter.addEventListener('click', handleCapture);
@@ -664,11 +710,10 @@ function bindEvents() {
   });
 
   window.addEventListener('beforeunload', () => {
-    if (state.previewRaf) cancelAnimationFrame(state.previewRaf);
+    stopHudMeter();
     revokeLastUrls();
     camera.stop();
     processor?.dispose();
-    liveViewfinder?.dispose();
   });
 }
 
@@ -687,7 +732,6 @@ async function registerServiceWorker() {
 async function boot() {
   try {
     processor = new WebGLProcessor();
-    liveViewfinder = new LiveViewfinderGL(els.liveCanvas);
     const verification = processor.verifyShaders();
     const linkedCount = verification.programs.filter((p) => p.linked).length;
     document.documentElement.dataset.shadersLinked = `${linkedCount}/${verification.programs.length}`;
@@ -710,7 +754,6 @@ async function boot() {
 
   bindEvents();
   registerServiceWorker();
-  startPreviewLoop();
 
   const params = new URLSearchParams(window.location.search);
   await initCamera(params.get('mock') === '1');

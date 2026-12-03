@@ -6,8 +6,11 @@
  * - Smart Focus Lock (single-shot) + 350ms Stabilization Wait + 4/6-frame EV Bracketing.
  */
 
-const HDR_BRACKET_EV = [-1.5, -0.5, 0.5, 1.5];
-const NIGHT_BRACKET_EV = [-1.5, -0.8, -0.2, 0.4, 1.0, 1.5];
+const HDR_BRACKET_EV = [-1.2, 0.0, 1.2];
+const NIGHT_BRACKET_EV = [-1.5, -0.5, 0.5, 1.5];
+
+const MAX_CAPTURE_W = 1920;
+const MAX_CAPTURE_H = 1440;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -140,18 +143,7 @@ export class CameraEngine {
     this.facingMode = 'environment';
     this.isMock = false;
     this.photoMaxSize = null;
-
-    const isLowMem =
-      (typeof navigator.deviceMemory === 'number' && navigator.deviceMemory <= 4) ||
-      /Android|Mobi/i.test(navigator.userAgent);
-    this.maxCaptureDim = isLowMem ? 1280 : 1920;
     this.preferFastVideoBurst = false;
-
-    // 640x480 internal preview buffer (used for Mock mode; live mode uploads <video> directly)
-    this.previewBuffer = document.createElement('canvas');
-    this.previewBuffer.width = 640;
-    this.previewBuffer.height = 480;
-    this.previewCtx = this.previewBuffer.getContext('2d', { alpha: false });
   }
 
   async start(facingMode = this.facingMode) {
@@ -164,29 +156,29 @@ export class CameraEngine {
       throw new Error('Camera API unavailable in this browser.');
     }
 
-    // Request 1080p/720p for smooth mobile preview decoding; takePhoto() still captures higher sensor res
+    // Cap getUserMedia at maxWidth: 1920, maxHeight: 1440 for 4GB RAM safety
     const attempts = [
       {
         video: {
           facingMode: { exact: facingMode },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
+          width: { ideal: 1920, max: MAX_CAPTURE_W },
+          height: { ideal: 1440, max: MAX_CAPTURE_H },
         },
         audio: false,
       },
       {
         video: {
           facingMode: { ideal: facingMode },
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
+          width: { ideal: 1920, max: MAX_CAPTURE_W },
+          height: { ideal: 1440, max: MAX_CAPTURE_H },
         },
         audio: false,
       },
       {
         video: {
           facingMode: { ideal: facingMode },
-          width: { ideal: 640 },
-          height: { ideal: 480 },
+          width: { ideal: 1280, max: MAX_CAPTURE_W },
+          height: { ideal: 720, max: MAX_CAPTURE_H },
         },
         audio: false,
       },
@@ -265,47 +257,35 @@ export class CameraEngine {
   }
 
   /**
-   * Returns direct <video> element for zero-copy GPU texture upload in live mode,
-   * or updates the 640x480 synthetic buffer in Mock mode.
+   * Draws a single static 640x480 synthetic preview frame for Mock mode (no rAF loop).
    */
-  samplePreviewFrame(timeMs = performance.now()) {
-    if (this.isMock) {
-      const w = this.previewBuffer.width;
-      const h = this.previewBuffer.height;
-      const swayX = Math.sin(timeMs * 0.0012) * 3;
-      const swayY = Math.cos(timeMs * 0.0015) * 2;
-      drawSyntheticScene(this.previewCtx, w, h, {
-        gain: 1.0,
-        dx: swayX,
-        dy: swayY,
-        hazeAlpha: 0.14,
-        frameIdx: -1,
-      });
-      return this.previewBuffer;
-    }
-
-    if (this.videoEl && this.videoEl.readyState >= 2 && this.videoEl.videoWidth > 0) {
-      return this.videoEl;
-    }
-
-    return null;
+  drawMockPreview(canvas) {
+    canvas.width = 640;
+    canvas.height = 480;
+    const ctx = canvas.getContext('2d', { alpha: false });
+    drawSyntheticScene(ctx, 640, 480, {
+      gain: 1.0,
+      dx: 0,
+      dy: 0,
+      hazeAlpha: 0.14,
+      frameIdx: -1,
+    });
   }
 
   getInfo() {
-    const w =
-      this.isMock
-        ? 1280
-        : this.photoMaxSize?.width || this.settings.width || this.videoEl?.videoWidth || 1280;
-    const h =
-      this.isMock
-        ? 960
-        : this.photoMaxSize?.height || this.settings.height || this.videoEl?.videoHeight || 720;
+    const rawW = this.isMock
+      ? 1280
+      : this.photoMaxSize?.width || this.settings.width || this.videoEl?.videoWidth || 1280;
+    const rawH = this.isMock
+      ? 960
+      : this.photoMaxSize?.height || this.settings.height || this.videoEl?.videoHeight || 720;
+    const scale = Math.min(1, MAX_CAPTURE_W / rawW, MAX_CAPTURE_H / rawH);
     return {
       isMock: this.isMock,
-      sensorWidth: w,
-      sensorHeight: h,
-      previewWidth: this.previewBuffer.width,
-      previewHeight: this.previewBuffer.height,
+      sensorWidth: Math.round(rawW * scale),
+      sensorHeight: Math.round(rawH * scale),
+      previewWidth: 640,
+      previewHeight: 480,
       hasImageCapture: !!this.imageCapture,
       capabilities: this.getProCapabilities(),
     };
@@ -390,9 +370,8 @@ export class CameraEngine {
   }
 
   async _clampBitmapSize(bitmap) {
-    const maxDim = Math.max(bitmap.width, bitmap.height);
-    if (maxDim <= this.maxCaptureDim) return bitmap;
-    const scale = this.maxCaptureDim / maxDim;
+    const scale = Math.min(1, MAX_CAPTURE_W / bitmap.width, MAX_CAPTURE_H / bitmap.height);
+    if (scale >= 1) return bitmap;
     const resizeWidth = Math.round(bitmap.width * scale);
     const resizeHeight = Math.round(bitmap.height * scale);
     const resized = await createImageBitmap(bitmap, {
@@ -407,10 +386,9 @@ export class CameraEngine {
   async _captureFastVideoFrame() {
     const vw = this.videoEl.videoWidth || 1280;
     const vh = this.videoEl.videoHeight || 720;
-    const scale = Math.max(vw, vh) > this.maxCaptureDim ? this.maxCaptureDim / Math.max(vw, vh) : 1;
+    const scale = Math.min(1, MAX_CAPTURE_W / vw, MAX_CAPTURE_H / vh);
     const cw = Math.round(vw * scale);
     const ch = Math.round(vh * scale);
-    // createImageBitmap(videoEl) directly on GPU when no resize needed (near-zero ms)
     if (scale === 1 && typeof createImageBitmap === 'function') {
       try {
         return await createImageBitmap(this.videoEl);
@@ -434,23 +412,23 @@ export class CameraEngine {
       return await this._captureFastVideoFrame();
     }
 
-    // Primary path: ImageCapture.takePhoto() with automatic switch to fast video burst if HAL is slow (>450ms)
     if (this.imageCapture) {
       try {
         const t0 = performance.now();
         const photoSettings = {};
         if (this.photoMaxSize) {
-          const maxDim = Math.max(this.photoMaxSize.width, this.photoMaxSize.height);
-          const scale = maxDim > this.maxCaptureDim ? this.maxCaptureDim / maxDim : 1;
+          const scale = Math.min(
+            1,
+            MAX_CAPTURE_W / this.photoMaxSize.width,
+            MAX_CAPTURE_H / this.photoMaxSize.height
+          );
           photoSettings.imageWidth = Math.round(this.photoMaxSize.width * scale);
           photoSettings.imageHeight = Math.round(this.photoMaxSize.height * scale);
         }
         const blob = await this.imageCapture.takePhoto(
           Object.keys(photoSettings).length ? photoSettings : undefined
         );
-        const elapsed = performance.now() - t0;
-        if (elapsed > 450) {
-          // Camera2 HAL takePhoto is slow on this device; use instant video frames for remaining burst
+        if (performance.now() - t0 > 450) {
           this.preferFastVideoBurst = true;
         }
         const rawBmp = await createImageBitmap(blob);

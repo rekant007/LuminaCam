@@ -43,13 +43,15 @@
       </div>
     </header>
 
-    <!-- Viewfinder Stage (640x480 WebGL2 preview buffer; full-res sensor capture) -->
+    <!-- Viewfinder Stage (Hardware <video> at 60fps with CSS filters; WebGL2 runs ONLY on shutter) -->
     <main class="viewfinder-stage">
       <div id="viewfinder-frame" class="viewfinder-frame">
-        <!-- Hidden hardware stream decoder (never pauses decoding on Android Chrome) -->
+        <!-- Hardware-accelerated live video element -->
         <video id="preview" class="preview-decoder" autoplay playsinline muted></video>
-        <!-- 640x480 WebGL2 live viewfinder canvas -->
-        <canvas id="live-canvas" class="live-canvas" width="640" height="480" aria-label="Live computational viewfinder"></canvas>
+        <!-- Optional CSS-filtered split overlay (attached only when Split is toggled on) -->
+        <video id="preview-filtered" class="preview-filtered hidden" autoplay playsinline muted></video>
+        <!-- Static 640x480 mock preview canvas (used only in ?mock=1 mode; 1x pixel scaling) -->
+        <canvas id="live-canvas" class="live-canvas hidden" width="640" height="480" aria-label="Mock camera viewfinder"></canvas>
 
         <!-- Composition Grid -->
         <div class="grid-overlay" aria-hidden="true">

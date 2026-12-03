@@ -590,88 +590,6 @@ void main() {
 }
 `;
 
-// Real-Time 640x480 Live Viewfinder Shader (supports Raw vs. Flagship split & zoom)
-const LIVE_PREVIEW_FRAGMENT = `#version 300 es
-precision highp float;
-
-in vec2 v_uv;
-out vec4 fragColor;
-
-uniform sampler2D u_tex;
-uniform vec2 u_texelSize;
-uniform float u_zoom;
-uniform int u_profile;
-uniform float u_splitEnabled;
-uniform float u_splitPos;
-uniform float u_evAdjust;
-uniform float u_warmthAdjust;
-
-float getLuma(vec3 c) {
-  return dot(c, vec3(0.299, 0.587, 0.114));
-}
-
-float computeSkinMask(vec3 c) {
-  float y  =  0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
-  float cb = -0.168736 * c.r - 0.331264 * c.g + 0.5 * c.b + 0.5;
-  float cr =  0.5 * c.r - 0.418688 * c.g - 0.081312 * c.b + 0.5;
-  float mY  = smoothstep(0.10, 0.24, y) * (1.0 - smoothstep(0.88, 0.98, y));
-  float mCb = smoothstep(0.34, 0.40, cb) * (1.0 - smoothstep(0.49, 0.55, cb));
-  float mCr = smoothstep(0.51, 0.55, cr) * (1.0 - smoothstep(0.67, 0.73, cr));
-  return clamp(mY * mCb * mCr, 0.0, 1.0);
-}
-
-void main() {
-  float zoom = clamp(u_zoom, 1.0, 3.0);
-  vec2 uv = (v_uv - 0.5) / zoom + 0.5;
-  vec3 raw = texture(u_tex, clamp(uv, 0.0, 1.0)).rgb;
-
-  // Left of split divider = Raw camera feed
-  if (u_splitEnabled > 0.5 && v_uv.x < u_splitPos) {
-    fragColor = vec4(raw, 1.0);
-    return;
-  }
-
-  // Fast real-time Flagship preview: 0.03 black-point dehaze + shadow lift + 1px crispness + profile
-  vec3 c = raw;
-  if (abs(u_evAdjust) > 0.001) c *= pow(2.0, u_evAdjust);
-  if (abs(u_warmthAdjust) > 0.001) {
-    c.r *= 1.0 + u_warmthAdjust * 0.14;
-    c.b *= 1.0 - u_warmthAdjust * 0.14;
-  }
-  c = clamp((c - vec3(0.025)) / 0.975, 0.0, 1.0);
-
-  vec3 nL = texture(u_tex, clamp(uv - vec2(u_texelSize.x, 0.0), 0.0, 1.0)).rgb;
-  vec3 nR = texture(u_tex, clamp(uv + vec2(u_texelSize.x, 0.0), 0.0, 1.0)).rgb;
-  vec3 nU = texture(u_tex, clamp(uv + vec2(0.0, u_texelSize.y), 0.0, 1.0)).rgb;
-  vec3 nD = texture(u_tex, clamp(uv - vec2(0.0, u_texelSize.y), 0.0, 1.0)).rgb;
-  float avgL = getLuma((nL + nR + nU + nD) * 0.25);
-  float cL = getLuma(c);
-  float shadowMask = 1.0 - smoothstep(0.06, 0.45, cL);
-  c = pow(max(c, vec3(0.0)), vec3(mix(1.0, 0.78, shadowMask)));
-  c = clamp(c + vec3((cL - avgL) * 0.28), 0.0, 1.0);
-
-  float skinMask = computeSkinMask(c);
-  vec3 sCurve = c * c * (3.0 - 2.0 * c);
-
-  if (u_profile == 1) {
-    c = mix(c, sCurve, 0.34);
-    c = mix(c, vec3(c.r * 1.01, c.g, c.b * 0.99), 0.5);
-  } else if (u_profile == 2) {
-    c = mix(c, sCurve, 0.22);
-    float lum = getLuma(c);
-    c = mix(vec3(lum), c, mix(1.30, 1.06, skinMask));
-  } else {
-    c = mix(c, sCurve, 0.18);
-    float lum = getLuma(c);
-    c = mix(vec3(lum), c, mix(1.14, 1.04, skinMask));
-    vec3 warmSkin = vec3(c.r * 1.02, c.g * 1.005, c.b * 0.98);
-    c = mix(c, warmSkin, skinMask * 0.65);
-  }
-
-  fragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
-}
-`;
-
 function compileShader(gl, type, source, label) {
   const shader = gl.createShader(type);
   gl.shaderSource(shader, source);
@@ -823,8 +741,15 @@ export class WebGLProcessor {
     const refIndex = alignmentResult.referenceIndex ?? 0;
     const refBitmap = bitmaps[refIndex];
 
-    const width = Math.min(refBitmap.width, this.maxTextureSize);
-    const height = Math.min(refBitmap.height, this.maxTextureSize);
+    // Force 1x pixel scaling (ignore devicePixelRatio) and cap at 1920x1440 for 4GB RAM safety
+    const capScale = Math.min(
+      1,
+      1920 / refBitmap.width,
+      1440 / refBitmap.height,
+      this.maxTextureSize / Math.max(refBitmap.width, refBitmap.height)
+    );
+    const width = Math.round(refBitmap.width * capScale);
+    const height = Math.round(refBitmap.height * capScale);
     const isNight = options.mode === 'night' ? 1.0 : 0.0;
     const isPortrait = options.mode === 'portrait' && !!options.portraitMask;
     const zoom = Math.max(1.0, Math.min(3.0, options.zoom ?? 1.0));
@@ -1026,98 +951,6 @@ export class WebGLProcessor {
     for (const prog of Object.values(this.programs)) {
       gl.deleteProgram(prog);
     }
-    gl.deleteBuffer(this.vbo);
-    gl.deleteVertexArray(this.vao);
-  }
-}
-
-/**
- * Lightweight 640x480 WebGL2 Live Viewfinder renderer with real-time
- * Raw vs. Flagship split divider, Color Science preview, and Super-Res zoom framing.
- */
-export class LiveViewfinderGL {
-  constructor(canvas) {
-    this.canvas = canvas;
-    this.gl = canvas.getContext('webgl2', {
-      alpha: false,
-      antialias: false,
-      depth: false,
-      stencil: false,
-      preserveDrawingBuffer: false,
-      powerPreference: 'high-performance',
-    });
-
-    if (!this.gl) {
-      throw new Error('WebGL2 unavailable for live viewfinder.');
-    }
-
-    const gl = this.gl;
-    this.program = linkProgram(gl, VERTEX_SHADER, LIVE_PREVIEW_FRAGMENT, 'livePreview');
-    this.locs = {
-      flipY: gl.getUniformLocation(this.program, 'u_flipY'),
-      tex: gl.getUniformLocation(this.program, 'u_tex'),
-      texelSize: gl.getUniformLocation(this.program, 'u_texelSize'),
-      zoom: gl.getUniformLocation(this.program, 'u_zoom'),
-      profile: gl.getUniformLocation(this.program, 'u_profile'),
-      splitEnabled: gl.getUniformLocation(this.program, 'u_splitEnabled'),
-      splitPos: gl.getUniformLocation(this.program, 'u_splitPos'),
-      evAdjust: gl.getUniformLocation(this.program, 'u_evAdjust'),
-      warmthAdjust: gl.getUniformLocation(this.program, 'u_warmthAdjust'),
-    };
-
-    this.vao = gl.createVertexArray();
-    this.vbo = gl.createBuffer();
-    gl.bindVertexArray(this.vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
-    gl.bufferData(
-      gl.ARRAY_BUFFER,
-      new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]),
-      gl.STATIC_DRAW
-    );
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-    gl.bindVertexArray(null);
-
-    this.texture = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, this.texture);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  }
-
-  renderFrame(sourceCanvas, { zoom = 1.0, profile = 'pixel', splitEnabled = false, splitPos = 0.5, evAdjust = 0, warmthAdjust = 0 } = {}) {
-    if (!sourceCanvas) return;
-    const gl = this.gl;
-    const w = this.canvas.width;
-    const h = this.canvas.height;
-
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.texture);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvas);
-
-    gl.viewport(0, 0, w, h);
-    gl.useProgram(this.program);
-    gl.uniform1f(this.locs.flipY, 1.0);
-    gl.uniform1i(this.locs.tex, 0);
-    gl.uniform2f(this.locs.texelSize, 1.0 / w, 1.0 / h);
-    gl.uniform1f(this.locs.zoom, Math.max(1.0, Math.min(3.0, zoom)));
-    gl.uniform1i(this.locs.profile, profileToIndex(profile));
-    gl.uniform1f(this.locs.splitEnabled, splitEnabled ? 1.0 : 0.0);
-    gl.uniform1f(this.locs.splitPos, splitPos);
-    gl.uniform1f(this.locs.evAdjust, evAdjust);
-    gl.uniform1f(this.locs.warmthAdjust, warmthAdjust);
-
-    gl.bindVertexArray(this.vao);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
-  }
-
-  dispose() {
-    const gl = this.gl;
-    if (!gl) return;
-    gl.deleteTexture(this.texture);
-    gl.deleteProgram(this.program);
     gl.deleteBuffer(this.vbo);
     gl.deleteVertexArray(this.vao);
   }
