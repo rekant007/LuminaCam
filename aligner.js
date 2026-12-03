@@ -17,17 +17,38 @@ const PATCH_POSITIONS = [
   [0.5, 0.72],
 ];
 
-function extractLumaBuffer(ctx, bitmap, proxyW, proxyH) {
+function extractLumaAndAwb(ctx, bitmap, proxyW, proxyH) {
   ctx.clearRect(0, 0, proxyW, proxyH);
   ctx.drawImage(bitmap, 0, 0, proxyW, proxyH);
   const { data } = ctx.getImageData(0, 0, proxyW, proxyH);
   const count = proxyW * proxyH;
   const luma = new Float32Array(count);
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  let valid = 0;
   for (let i = 0; i < count; i++) {
     const idx = i * 4;
-    luma[i] = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+    const r = data[idx];
+    const g = data[idx + 1];
+    const b = data[idx + 2];
+    const y = 0.299 * r + 0.587 * g + 0.114 * b;
+    luma[i] = y;
+    if (y > 28 && y < 228) {
+      sumR += r;
+      sumG += g;
+      sumB += b;
+      valid++;
+    }
   }
-  return luma;
+  let awbR = 1.0;
+  let awbB = 1.0;
+  if (valid > 64 && sumR > 0 && sumG > 0 && sumB > 0) {
+    // 45% Gray-World cast neutralization clamped safely so natural warm/cool scenes stay authentic
+    awbR = Math.max(0.90, Math.min(1.12, 1.0 + (sumG / sumR - 1.0) * 0.45));
+    awbB = Math.max(0.90, Math.min(1.12, 1.0 + (sumG / sumB - 1.0) * 0.45));
+  }
+  return { luma, awbGain: [Number(awbR.toFixed(3)), 1.0, Number(awbB.toFixed(3))] };
 }
 
 function sliceNormalizedPatch(buf, bw, bh, cx, cy, winW, searchR) {
@@ -225,7 +246,8 @@ export function alignFrames(bitmaps, options = {}) {
   canvas.height = proxyH;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
-  const lumaBuffers = bitmaps.map((bmp) => extractLumaBuffer(ctx, bmp, proxyW, proxyH));
+  const extracted = bitmaps.map((bmp) => extractLumaAndAwb(ctx, bmp, proxyW, proxyH));
+  const lumaBuffers = extracted.map((e) => e.luma);
   canvas.width = 0;
   canvas.height = 0;
 
@@ -336,6 +358,7 @@ export function alignFrames(bitmaps, options = {}) {
   return {
     referenceIndex,
     avgSceneLuma: Number((refMean / 255).toFixed(3)),
+    awbGain: extracted[referenceIndex].awbGain,
     alignments,
   };
 }

@@ -146,6 +146,23 @@ void main() {
 
   vec3 fused = (totalW > 1e-5) ? (accum / totalW) : refRgb;
 
+  // Virtual Dual-Exposure HDR Fusion when hardware AE was locked across burst frames:
+  // synthesizes -EV highlight recovery & +EV clean shadow recovery from the noise-averaged base
+  if (isTrueBracket < 0.5) {
+    vec3 vUnder = pow(max(fused, vec3(0.0)), vec3(1.30));
+    vec3 vMid = fused;
+    vec3 vOver = 1.0 - pow(max(vec3(1.0) - fused, vec3(0.0)), vec3(1.70));
+
+    float lU = getLuma(vUnder);
+    float lM = getLuma(vMid);
+    float lO = getLuma(vOver);
+    float wU = exp(-pow(lU - 0.52, 2.0) / 0.12) * smoothstep(0.55, 0.92, lM);
+    float wM = exp(-pow(lM - 0.50, 2.0) / 0.14) + 0.15;
+    float wO = exp(-pow(lO - 0.48, 2.0) / 0.12) * (1.0 - smoothstep(0.10, 0.52, lM));
+
+    fused = (vUnder * wU + vMid * wM + vOver * wO) / max(wU + wM + wO, 1e-4);
+  }
+
   // Adaptive dim-light & Night Sight clean shadow lift after multi-frame noise averaging
   float dimLift = max(u_nightMode, u_dimFactor * 0.85);
   if (dimLift > 0.05) {
@@ -193,12 +210,13 @@ void main() {
   vec3 centerRgb = texture(u_tex, v_uv).rgb;
   vec3 centerYcc = rgbToYCbCr(centerRgb);
 
-  // Conservative bilateral denoise (sigmaColor reduced 50%) + frequency separation in 17 taps
+  // Conservative bilateral denoise (sigmaColor reduced 50%) + highlight chroma-fringe suppression
   float lowLightBoost = max(u_nightMode, u_dimFactor * 0.85);
   float shadowFactor = 1.0 - smoothstep(0.08, 0.45, centerYcc.x);
+  float fringeFactor = smoothstep(0.74, 0.94, centerYcc.x);
   float sigmaSpace = 2.0;
   float sigmaLuma = mix(0.022, 0.036, shadowFactor) * mix(1.0, 1.22, lowLightBoost);
-  float sigmaChroma = mix(0.075, 0.135, shadowFactor) * mix(1.0, 1.32, lowLightBoost);
+  float sigmaChroma = mix(0.075, 0.135, max(shadowFactor, fringeFactor * 0.75)) * mix(1.0, 1.32, lowLightBoost);
 
   float invSpace2 = -0.5 / (sigmaSpace * sigmaSpace);
   float invLuma2 = -0.5 / (sigmaLuma * sigmaLuma);
@@ -397,6 +415,7 @@ uniform int u_profile;
 uniform float u_nightMode;
 uniform float u_evAdjust;
 uniform float u_warmthAdjust;
+uniform vec3 u_awbGain;
 
 float getLuma(vec3 c) {
   return dot(c, vec3(0.299, 0.587, 0.114));
@@ -424,9 +443,11 @@ vec3 applyColorProfile(vec3 c, int profile) {
     // Deepen shadow toe slightly while keeping skin lifted
     float shadowToe = (1.0 - smoothstep(0.0, 0.28, luma)) * (1.0 - skinMask * 0.65);
     dramatic *= mix(1.0, 0.88, shadowToe);
-    // Subtle split-tone
+    // Subtle split-tone & natural optical Leica vignette
     float hiT = smoothstep(0.45, 0.92, luma);
     vec3 split = dramatic + mix(vec3(-0.008, 0.0, 0.012), vec3(0.015, 0.006, -0.010), hiT);
+    vec2 vigD = v_uv - vec2(0.5);
+    split *= 1.0 - 0.14 * dot(vigD, vigD);
     float dLum = getLuma(split);
     vec3 graded = mix(vec3(dLum), split, mix(1.06, 0.96, skinMask));
     return clamp(graded, 0.0, 1.0);
@@ -467,6 +488,9 @@ vec3 applyColorProfile(vec3 c, int profile) {
 
 void main() {
   vec3 c = texture(u_tex, v_uv).rgb;
+
+  // Gray-World indoor cast neutralization before color profile grading
+  c *= u_awbGain;
 
   if (abs(u_evAdjust) > 0.001) {
     c *= pow(2.0, u_evAdjust);
@@ -904,11 +928,13 @@ export class WebGLProcessor {
       gl.useProgram(pColor);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, rtA.tex);
+      const awb = alignmentResult.awbGain || [1.0, 1.0, 1.0];
       gl.uniform1i(gl.getUniformLocation(pColor, 'u_tex'), 0);
       gl.uniform1i(gl.getUniformLocation(pColor, 'u_profile'), profileIdx);
       gl.uniform1f(gl.getUniformLocation(pColor, 'u_nightMode'), isNight);
       gl.uniform1f(gl.getUniformLocation(pColor, 'u_evAdjust'), options.evAdjust ?? 0.0);
       gl.uniform1f(gl.getUniformLocation(pColor, 'u_warmthAdjust'), options.warmthAdjust ?? 0.0);
+      gl.uniform3f(gl.getUniformLocation(pColor, 'u_awbGain'), awb[0], awb[1], awb[2]);
 
       const needsZoomOrPortrait = zoom > 1.01 || isPortrait;
       if (!needsZoomOrPortrait) {

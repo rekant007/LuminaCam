@@ -648,6 +648,33 @@ function bindEvents() {
   els.btnSaveFull.addEventListener('click', saveFullResPhoto);
   els.btnSaveProof.addEventListener('click', saveSideBySideProof);
 
+  // Live Viewfinder Tap-to-Focus & Meter
+  let tapFocusTimer = null;
+  els.viewfinderFrame.addEventListener('click', (e) => {
+    if (state.busy) return;
+    if (e.target.closest('button, input, .zoom-bar, .pro-drawer, .floating-control, .split-handle')) {
+      return;
+    }
+    const rect = els.viewfinderFrame.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const nx = Math.max(0.08, Math.min(0.92, (e.clientX - rect.left) / rect.width));
+    const ny = Math.max(0.08, Math.min(0.92, (e.clientY - rect.top) / rect.height));
+    els.focusReticle.style.left = `${(nx * 100).toFixed(1)}%`;
+    els.focusReticle.style.top = `${(ny * 100).toFixed(1)}%`;
+    els.focusReticle.classList.add('active');
+    setProgressRings(1.0);
+    camera.focusAtPoint(nx, ny);
+    clearTimeout(tapFocusTimer);
+    tapFocusTimer = setTimeout(() => {
+      if (!state.busy) {
+        els.focusReticle.classList.remove('active');
+        setProgressRings(0);
+        els.focusReticle.style.left = '50%';
+        els.focusReticle.style.top = '50%';
+      }
+    }, 1100);
+  });
+
   // Live Viewfinder Split Divider drag
   let draggingLive = false;
   const updateLiveFromPointer = (clientX) => {

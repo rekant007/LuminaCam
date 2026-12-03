@@ -370,6 +370,32 @@ export class CameraEngine {
     }
   }
 
+  /**
+   * Flagship Tap-to-Focus & Tap-to-Meter at normalized coordinates [0..1, 0..1].
+   */
+  async focusAtPoint(nx, ny) {
+    if (this.isMock || !this.track) return false;
+    const c = this.capabilities || {};
+    const x = Math.max(0.05, Math.min(0.95, nx));
+    const y = Math.max(0.05, Math.min(0.95, ny));
+    try {
+      const constraint = {};
+      if (Array.isArray(c.focusMode) && c.focusMode.includes('single-shot')) {
+        constraint.focusMode = 'single-shot';
+      }
+      if ('pointsOfInterest' in c || typeof c.pointsOfInterest !== 'undefined') {
+        constraint.pointsOfInterest = [{ x, y }];
+      }
+      if (Object.keys(constraint).length) {
+        await this.track.applyConstraints({ advanced: [constraint] });
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
   async _clampBitmapSize(bitmap) {
     const scale = Math.min(1, MAX_CAPTURE_W / bitmap.width, MAX_CAPTURE_H / bitmap.height);
     if (scale >= 1) return bitmap;
