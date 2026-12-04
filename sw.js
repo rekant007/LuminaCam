@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'luminacam-sprint01-v2';
+const CACHE_VERSION = 'luminacam-sprint01-v3';
 const APP_SHELL = [
   './',
   './index.html',
@@ -7,6 +7,7 @@ const APP_SHELL = [
   './src/app.js',
   './src/core/lumina-core.js',
   './src/core/pipeline.js',
+  './src/core/backend-client.js',
   './src/engines/l-truecolor.js',
   './src/engines/l-tonemap.js',
   './src/engines/l-cleardetail.js',

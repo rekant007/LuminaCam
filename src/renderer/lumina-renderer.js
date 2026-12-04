@@ -142,6 +142,66 @@ export class LuminaRenderer {
     }
   }
 
+  async validateRemoteResult(refBitmap, remoteResult) {
+    const afterBitmap = await createImageBitmap(remoteResult.afterBlob);
+    try {
+      const width = afterBitmap.width;
+      const height = afterBitmap.height;
+      const pw = 256;
+      const ph = Math.max(64, Math.round((height / width) * pw));
+
+      const beforeMetrics = analyzeSource(refBitmap, pw, ph);
+      const afterMetrics = analyzeSource(afterBitmap, pw, ph);
+      const sharpnessDeltaPct =
+        beforeMetrics.sharpness > 0.1
+          ? Math.round(((afterMetrics.sharpness - beforeMetrics.sharpness) / beforeMetrics.sharpness) * 100)
+          : 0;
+
+      const rawScale = Math.min(1, 960 / Math.max(refBitmap.width, refBitmap.height));
+      const rawCanvas = document.createElement('canvas');
+      rawCanvas.width = Math.round(refBitmap.width * rawScale);
+      rawCanvas.height = Math.round(refBitmap.height * rawScale);
+      rawCanvas.getContext('2d', { alpha: false }).drawImage(
+        refBitmap,
+        0,
+        0,
+        rawCanvas.width,
+        rawCanvas.height
+      );
+      const beforeBlob = await new Promise((resolve) =>
+        rawCanvas.toBlob((b) => resolve(b), 'image/jpeg', 0.88)
+      );
+      rawCanvas.width = 0;
+      rawCanvas.height = 0;
+
+      return {
+        width,
+        height,
+        beforeBlob,
+        afterBlob: remoteResult.afterBlob,
+        processingLog: remoteResult.processingLog,
+        totalMs: remoteResult.totalMs,
+        source: 'python-backend',
+        framesUsed: remoteResult.framesUsed,
+        metrics: {
+          rawSharpness: beforeMetrics.sharpness,
+          processedSharpness: afterMetrics.sharpness,
+          sharpnessDeltaPct,
+          rawHighlightClipPct: beforeMetrics.highlightClipPct,
+          processedHighlightClipPct: afterMetrics.highlightClipPct,
+          rawShadowClipPct: beforeMetrics.shadowClipPct,
+          processedShadowClipPct: afterMetrics.shadowClipPct,
+        },
+      };
+    } finally {
+      try {
+        afterBitmap.close();
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
   saveFullResJpeg(result, profile = 'natural') {
     if (!result?.afterBlob) return;
     const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);

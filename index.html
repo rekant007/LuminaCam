@@ -23,6 +23,10 @@
       </div>
 
       <div class="top-actions">
+        <button id="btn-backend" class="icon-pill" type="button" title="Configure Python Backend URL">
+          <span id="backend-label">Local GPU</span>
+        </button>
+
         <button id="btn-upload" class="icon-pill" type="button" title="Upload test photo">
           Test Image
         </button>
@@ -118,6 +122,26 @@
           Save Full-Res JPEG (95%)
         </button>
       </footer>
+    </section>
+
+    <!-- Python Backend Configuration Modal -->
+    <section id="backend-modal" class="backend-modal hidden" role="dialog" aria-modal="true" aria-label="Backend Engine Settings">
+      <div class="backend-card">
+        <header class="backend-card-head">
+          <strong>Lumina Imaging Backend</strong>
+          <button id="btn-close-backend" class="text-btn" type="button">Done</button>
+        </header>
+        <p class="backend-help">
+          Connect to your Python OpenCV FastAPI server (<code>POST /process-burst</code>) via HTTPS tunnel (e.g. ngrok/Cloudflare) or local URL. Falls back to local WebGL2 GPU automatically when offline.
+        </p>
+        <label class="backend-label" for="input-backend-url">Backend Base URL</label>
+        <input id="input-backend-url" class="backend-input" type="url" placeholder="https://your-tunnel.ngrok-free.app or http://127.0.0.1:8000" />
+        <div class="backend-row">
+          <button id="btn-check-backend" class="action-btn secondary" type="button">Test /health</button>
+          <button id="btn-mode-toggle" class="action-btn primary" type="button">Mode: Auto (Cloud → Local)</button>
+        </div>
+        <div id="backend-status-text" class="backend-status">Checking…</div>
+      </div>
     </section>
   </div>
 

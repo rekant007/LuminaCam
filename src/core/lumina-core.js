@@ -47,9 +47,11 @@ export function linkProgram(gl, vertSrc, fragSrc, label) {
   return prog;
 }
 
-function drawSyntheticTestScene(ctx, w, h) {
+function drawSyntheticTestScene(ctx, w, h, { dx = 0, dy = 0, seed = 0 } = {}) {
+  ctx.save();
   ctx.fillStyle = '#070a10';
   ctx.fillRect(0, 0, w, h);
+  ctx.translate(dx, dy);
 
   // Backlit bright window / sky gradient (tests highlight roll-off)
   const sky = ctx.createLinearGradient(0, 0, 0, h * 0.54);
@@ -114,8 +116,9 @@ function drawSyntheticTestScene(ctx, w, h) {
 
   for (let i = 0; i < 420; i++) {
     ctx.fillStyle = i % 2 === 0 ? 'rgba(40, 210, 175, 0.09)' : 'rgba(220, 90, 160, 0.08)';
-    ctx.fillRect((i * 197) % w, (i * 263) % h, 2, 2);
+    ctx.fillRect((i * 197 + seed * 37) % w, (i * 263 + seed * 53) % h, 2, 2);
   }
+  ctx.restore();
 }
 
 export class LuminaImageCore {
@@ -304,6 +307,10 @@ export class LuminaImageCore {
       }
     }
 
+    return await this._captureVideoBitmap(maxWidth, maxHeight);
+  }
+
+  async _captureVideoBitmap(maxWidth = 1920, maxHeight = 1440) {
     const vw = this.videoEl.videoWidth || 1280;
     const vh = this.videoEl.videoHeight || 720;
     const scale = Math.min(1, maxWidth / vw, maxHeight / vh);
@@ -317,6 +324,54 @@ export class LuminaImageCore {
     c.width = 0;
     c.height = 0;
     return bmp;
+  }
+
+  /**
+   * Captures a rapid 3-5 frame burst for the Python Imaging Backend,
+   * switching to 34ms video-frame burst if hardware takePhoto() exceeds 250ms.
+   */
+  async captureBurst({ count = 4, maxWidth = 1920, maxHeight = 1440, onProgress = () => {} } = {}) {
+    const n = Math.max(1, Math.min(5, count));
+    const bitmaps = [];
+
+    if (this.isMock) {
+      const c = document.createElement('canvas');
+      c.width = 1280;
+      c.height = 960;
+      const ctx = c.getContext('2d', { alpha: false });
+      try {
+        for (let i = 0; i < n; i++) {
+          onProgress(`Capturing mock burst ${i + 1}/${n}…`);
+          drawSyntheticTestScene(ctx, 1280, 960, {
+            dx: i === 0 ? 0 : Math.round(Math.sin(i * 2.1) * 5),
+            dy: i === 0 ? 0 : Math.round(Math.cos(i * 1.7) * 4),
+            seed: i + 1,
+          });
+          bitmaps.push(await createImageBitmap(c));
+        }
+        return bitmaps;
+      } finally {
+        c.width = 0;
+        c.height = 0;
+      }
+    }
+
+    let useFastVideo = !this.imageCapture;
+    for (let i = 0; i < n; i++) {
+      onProgress(`Capturing burst ${i + 1}/${n}…`);
+      if (!useFastVideo) {
+        const t0 = performance.now();
+        const bmp = await this.captureBitmap({ maxWidth, maxHeight });
+        bitmaps.push(bmp);
+        if (performance.now() - t0 > 250) {
+          useFastVideo = true;
+        }
+      } else {
+        if (i > 0) await new Promise((r) => setTimeout(r, 34));
+        bitmaps.push(await this._captureVideoBitmap(maxWidth, maxHeight));
+      }
+    }
+    return bitmaps;
   }
 
   _createPooledTarget(width, height) {

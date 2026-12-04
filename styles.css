@@ -61,7 +61,9 @@ body {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex: 1 1 auto;
   min-width: 0;
+  overflow: hidden;
 }
 
 .brand-dot {
@@ -76,9 +78,13 @@ body {
   font-size: 0.9rem;
   font-weight: 700;
   letter-spacing: -0.02em;
+  flex-shrink: 0;
 }
 
 .pill-badge {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 0.62rem;
   font-weight: 700;
   letter-spacing: 0.03em;
@@ -101,6 +107,7 @@ body {
   display: flex;
   align-items: center;
   gap: 5px;
+  flex-shrink: 0;
 }
 
 .icon-pill {
@@ -118,6 +125,36 @@ body {
   cursor: pointer;
   white-space: nowrap;
   touch-action: manipulation;
+}
+
+@media (max-width: 420px) {
+  .top-bar {
+    gap: 4px;
+    padding: max(8px, env(safe-area-inset-top)) 8px 8px;
+  }
+
+  .brand-group {
+    gap: 4px;
+  }
+
+  .brand-name {
+    font-size: 0.82rem;
+  }
+
+  .pill-badge {
+    font-size: 0.56rem;
+    padding: 2px 6px;
+  }
+
+  .top-actions {
+    gap: 4px;
+  }
+
+  .icon-pill {
+    min-height: 28px;
+    padding: 0 7px;
+    font-size: 0.65rem;
+  }
 }
 
 .icon-pill[aria-pressed="true"] {
@@ -535,4 +572,69 @@ body {
   background: #0284c7;
   border-color: transparent;
   color: #ffffff;
+}
+
+/* Backend Connection Modal */
+.backend-modal {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.86);
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.backend-card {
+  width: 100%;
+  max-width: 420px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.backend-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.92rem;
+}
+
+.backend-help {
+  margin: 0;
+  font-size: 0.72rem;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.backend-label {
+  font-size: 0.7rem;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.backend-input {
+  width: 100%;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: #000000;
+  color: var(--text);
+  font-size: 0.78rem;
+}
+
+.backend-row {
+  display: grid;
+  grid-template-columns: 1fr 1.4fr;
+  gap: 8px;
+}
+
+.backend-status {
+  font-size: 0.72rem;
+  color: var(--accent);
 }

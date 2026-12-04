@@ -1,5 +1,13 @@
 import { LuminaPipeline } from './core/pipeline.js';
 import { LuminaRenderer } from './renderer/lumina-renderer.js';
+import {
+  checkBackendHealth,
+  getDefaultBackendUrl,
+  getStoredEngineMode,
+  processBurstRemote,
+  setStoredBackendUrl,
+  setStoredEngineMode,
+} from './core/backend-client.js';
 
 const state = {
   profile: 'natural',
@@ -7,11 +15,22 @@ const state = {
   lastResult: null,
   splitPct: 50,
   deferredInstallPrompt: null,
+  backendUrl: getDefaultBackendUrl(),
+  engineMode: getStoredEngineMode(), // 'auto' | 'local'
+  backendOnline: false,
 };
 
 const els = {
   preview: document.getElementById('preview'),
   mockCanvas: document.getElementById('mock-canvas'),
+  btnBackend: document.getElementById('btn-backend'),
+  backendLabel: document.getElementById('backend-label'),
+  backendModal: document.getElementById('backend-modal'),
+  btnCloseBackend: document.getElementById('btn-close-backend'),
+  inputBackendUrl: document.getElementById('input-backend-url'),
+  btnCheckBackend: document.getElementById('btn-check-backend'),
+  btnModeToggle: document.getElementById('btn-mode-toggle'),
+  backendStatusText: document.getElementById('backend-status-text'),
   btnMockToggle: document.getElementById('btn-mock-toggle'),
   mockLabel: document.getElementById('mock-label'),
   btnUpload: document.getElementById('btn-upload'),
@@ -50,6 +69,40 @@ function showToast(msg, durationMs = 2200) {
       els.statusToast.classList.add('hidden');
     }, durationMs);
   }
+}
+
+function updateBackendUI() {
+  els.inputBackendUrl.value = state.backendUrl;
+  els.btnModeToggle.textContent =
+    state.engineMode === 'local' ? 'Mode: Local GPU Only' : 'Mode: Auto (Cloud → Local)';
+
+  if (state.engineMode === 'local') {
+    els.backendLabel.textContent = 'Local GPU';
+    els.btnBackend.setAttribute('aria-pressed', 'false');
+    els.backendStatusText.textContent = 'Local WebGL2 GPU mode forced.';
+  } else if (state.backendOnline && state.backendUrl) {
+    els.backendLabel.textContent = 'Py Cloud';
+    els.btnBackend.setAttribute('aria-pressed', 'true');
+    els.backendStatusText.textContent = `Connected: ${state.backendUrl} (/health ready)`;
+  } else {
+    els.backendLabel.textContent = 'Local GPU';
+    els.btnBackend.setAttribute('aria-pressed', 'false');
+    els.backendStatusText.textContent = state.backendUrl
+      ? `Offline/Unreachable (${state.backendUrl}) — using Local WebGL2 GPU fallback`
+      : 'No backend URL set — using Local WebGL2 GPU';
+  }
+}
+
+async function refreshBackendStatus() {
+  if (!state.backendUrl || state.engineMode === 'local') {
+    state.backendOnline = false;
+    updateBackendUI();
+    return false;
+  }
+  const res = await checkBackendHealth(state.backendUrl);
+  state.backendOnline = res.online;
+  updateBackendUI();
+  return res.online;
 }
 
 async function initCamera(preferMock = false) {
@@ -157,71 +210,137 @@ function openComparison(result) {
   els.thumbEmpty.classList.add('hidden');
   els.btnLastShot.disabled = false;
 
-  els.compareSummary.textContent = `${result.width}×${result.height} • ${result.totalMs}ms Total • DPR 1.0`;
+  const sourceLabel = result.source === 'python-backend' ? `Py Burst (${result.framesUsed}f)` : 'WebGL2 GPU';
+  els.compareSummary.textContent = `${result.width}×${result.height} • ${result.totalMs}ms • ${sourceLabel}`;
   renderValidationReport(result);
   updateSplitSlider(50);
   els.compareModal.classList.remove('hidden');
-
-  console.info('[LuminaPipeline] processingLog:', result.processingLog, 'metrics:', result.metrics);
 }
 
-async function runPipelineOnBitmap(rawBitmap) {
-  if (state.busy || !pipeline) {
-    rawBitmap?.close();
-    return null;
-  }
+async function runLocalPipelineOnBitmap(rawBitmap) {
+  const { frame, outputCanvas } = await pipeline.process(rawBitmap, {
+    profile: state.profile,
+    onStage: (stage) => showToast(`Running ${stage}…`, 0),
+  });
+
+  const result = await renderer.validateAndExport(frame, outputCanvas, { jpegQuality: 0.95 });
+  showToast(`Processed locally in ${result.totalMs}ms`, 1800);
+  openComparison(result);
+  return state.lastResult;
+}
+
+async function handleShutter() {
+  if (state.busy || !pipeline) return;
   state.busy = true;
   els.btnShutter.disabled = true;
   els.btnShutter.classList.add('busy');
 
-  try {
-    const { frame, outputCanvas } = await pipeline.process(rawBitmap, {
-      profile: state.profile,
-      onStage: (stage) => showToast(`Running ${stage}…`, 0),
-    });
+  const prof = pipeline.deviceProfile;
+  const tryRemote = state.engineMode !== 'local' && !!state.backendUrl;
 
-    const result = await renderer.validateAndExport(frame, outputCanvas, { jpegQuality: 0.95 });
-    showToast(`Processed in ${result.totalMs}ms`, 1800);
-    openComparison(result);
-    return state.lastResult;
-  } catch (err) {
-    console.error('Lumina pipeline error:', err);
-    showToast(`Pipeline error: ${err.message}`, 3000);
-    try {
-      rawBitmap?.close();
-    } catch {
-      // Ignore
+  let burstBitmaps = [];
+  try {
+    if (tryRemote) {
+      burstBitmaps = await pipeline.core.captureBurst({
+        count: 4,
+        maxWidth: prof.maxWidth,
+        maxHeight: prof.maxHeight,
+        onProgress: (msg) => showToast(msg, 0),
+      });
+
+      try {
+        showToast('Sending 4-frame burst to Python Backend…', 0);
+        const remoteRes = await processBurstRemote(state.backendUrl, burstBitmaps);
+        state.backendOnline = true;
+        updateBackendUI();
+        const validated = await renderer.validateRemoteResult(burstBitmaps[0], remoteRes);
+        showToast(`Python Engine: ${validated.totalMs}ms`, 1800);
+        openComparison(validated);
+        return state.lastResult;
+      } catch (remoteErr) {
+        console.warn('Backend unreachable, falling back to Local WebGL2 GPU:', remoteErr);
+        state.backendOnline = false;
+        updateBackendUI();
+        showToast('Backend unreachable — running Local WebGL2 GPU…', 0);
+        const keepBmp = burstBitmaps[0];
+        for (let i = 1; i < burstBitmaps.length; i++) {
+          try {
+            burstBitmaps[i].close();
+          } catch {
+            // Ignore
+          }
+        }
+        burstBitmaps = [];
+        return await runLocalPipelineOnBitmap(keepBmp);
+      }
     }
+
+    showToast('Capturing sensor frame…', 0);
+    const bmp = await pipeline.core.captureBitmap({
+      maxWidth: prof.maxWidth,
+      maxHeight: prof.maxHeight,
+    });
+    return await runLocalPipelineOnBitmap(bmp);
+  } catch (err) {
+    console.error('Capture pipeline error:', err);
+    showToast(`Error: ${err.message}`, 2800);
     return null;
   } finally {
+    for (const bmp of burstBitmaps) {
+      try {
+        bmp.close();
+      } catch {
+        // Ignore if already closed
+      }
+    }
     state.busy = false;
     els.btnShutter.disabled = false;
     els.btnShutter.classList.remove('busy');
   }
 }
 
-async function handleShutter() {
-  if (state.busy || !pipeline) return;
-  showToast('Capturing sensor frame…', 0);
-  const bmp = await pipeline.core.captureBitmap({
-    maxWidth: pipeline.deviceProfile.maxWidth,
-    maxHeight: pipeline.deviceProfile.maxHeight,
-  });
-  return runPipelineOnBitmap(bmp);
-}
-
 async function handleFileUpload(e) {
   const file = e.target.files?.[0];
   e.target.value = '';
-  if (!file) return;
-  const bmp = await createImageBitmap(file);
-  await runPipelineOnBitmap(bmp);
+  if (!file || state.busy) return;
+  state.busy = true;
+  els.btnShutter.disabled = true;
+  try {
+    const bmp = await createImageBitmap(file);
+    return await runLocalPipelineOnBitmap(bmp);
+  } finally {
+    state.busy = false;
+    els.btnShutter.disabled = false;
+  }
 }
 
 function bindEvents() {
   els.profileBtns.forEach((btn) =>
     btn.addEventListener('click', () => setProfile(btn.dataset.profile))
   );
+
+  els.btnBackend.addEventListener('click', () => {
+    updateBackendUI();
+    els.backendModal.classList.remove('hidden');
+  });
+
+  els.btnCloseBackend.addEventListener('click', () => {
+    state.backendUrl = setStoredBackendUrl(els.inputBackendUrl.value);
+    els.backendModal.classList.add('hidden');
+    refreshBackendStatus();
+  });
+
+  els.btnCheckBackend.addEventListener('click', async () => {
+    state.backendUrl = setStoredBackendUrl(els.inputBackendUrl.value);
+    els.backendStatusText.textContent = 'Checking /health…';
+    const ok = await refreshBackendStatus();
+    if (ok) showToast('Python Backend Ready', 1600);
+  });
+
+  els.btnModeToggle.addEventListener('click', () => {
+    state.engineMode = setStoredEngineMode(state.engineMode === 'auto' ? 'local' : 'auto');
+    refreshBackendStatus();
+  });
 
   els.btnMockToggle.addEventListener('click', () => {
     initCamera(!pipeline.core.isMock);
@@ -260,7 +379,6 @@ function bindEvents() {
     showToast('Saved Side-by-Side Proof', 1800);
   });
 
-  // Interactive split-screen drag
   let dragging = false;
   const updateFromPointer = (clientX) => {
     const rect = els.splitContainer.getBoundingClientRect();
@@ -341,6 +459,7 @@ async function boot() {
 
   bindEvents();
   registerServiceWorker();
+  refreshBackendStatus();
 
   const params = new URLSearchParams(window.location.search);
   await initCamera(params.get('mock') === '1');
