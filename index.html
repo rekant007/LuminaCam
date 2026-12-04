@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#000000" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black" />
-  <title>LuminaCam — Flagship Computational Camera</title>
+  <title>Lumina Engine — Sprint 01 Core Pipeline</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
   <link rel="apple-touch-icon" href="./icons/icon-192.png" />
@@ -14,151 +14,62 @@
 </head>
 <body>
   <div id="app" class="app-shell">
-    <!-- Night Sight Bright White Screen Flash Overlay -->
-    <div id="screen-flash" class="screen-flash" aria-hidden="true"></div>
-
-    <!-- Top Status & Quick Controls Bar -->
+    <!-- Top Header -->
     <header class="top-bar">
       <div class="brand-group">
         <span class="brand-dot" aria-hidden="true"></span>
-        <span class="brand-name">LuminaCam</span>
+        <span class="brand-name">Lumina</span>
+        <span id="device-badge" class="pill-badge">Sprint 01</span>
       </div>
 
       <div class="top-actions">
-        <button id="btn-live-split" class="icon-pill" type="button" aria-pressed="false" title="Toggle live Raw vs. Flagship split view">
-          Split
+        <button id="btn-upload" class="icon-pill" type="button" title="Upload test photo">
+          Test Image
         </button>
-        <button id="btn-hud-toggle" class="icon-pill" type="button" aria-pressed="false" title="Toggle live telemetry HUD">
-          HUD
-        </button>
-        <button id="btn-screen-flash" class="icon-pill hidden" type="button" aria-pressed="false" title="Toggle Night Screen Flash">
-          <span id="flash-label">Flash Off</span>
-        </button>
+        <input id="file-upload" type="file" accept="image/*" class="hidden" />
+
         <button id="btn-mock-toggle" class="icon-pill" type="button" aria-pressed="false" title="Switch Live / Mock sensor">
           <span id="mock-label">Live</span>
         </button>
+
         <button id="btn-install" class="icon-pill hidden" type="button" title="Install PWA">
           Install
         </button>
       </div>
     </header>
 
-    <!-- Viewfinder Stage (Hardware <video> at 60fps with CSS filters; WebGL2 runs ONLY on shutter) -->
+    <!-- Native 60fps Viewfinder (WebGL2 runs strictly on capture) -->
     <main class="viewfinder-stage">
-      <div id="viewfinder-frame" class="viewfinder-frame">
-        <!-- Hardware-accelerated live video element -->
-        <video id="preview" class="preview-decoder" autoplay playsinline muted></video>
-        <!-- Optional CSS-filtered split overlay (attached only when Split is toggled on) -->
-        <video id="preview-filtered" class="preview-filtered hidden" autoplay playsinline muted></video>
-        <!-- Static 640x480 mock preview canvas (used only in ?mock=1 mode; 1x pixel scaling) -->
-        <canvas id="live-canvas" class="live-canvas hidden" width="640" height="480" aria-label="Mock camera viewfinder"></canvas>
+      <div class="viewfinder-frame">
+        <video id="preview" class="preview-video" autoplay playsinline muted></video>
+        <canvas id="mock-canvas" class="mock-canvas hidden" width="640" height="480" aria-label="Mock sensor preview"></canvas>
 
-        <!-- Composition Grid -->
         <div class="grid-overlay" aria-hidden="true">
           <span></span><span></span><span></span><span></span>
         </div>
 
-        <!-- Live Raw vs. Flagship Split Divider -->
-        <div id="live-split-tags" class="live-split-tags hidden" aria-hidden="true">
-          <span class="split-tag tag-before">RAW</span>
-          <span class="split-tag tag-after">FLAGSHIP</span>
-        </div>
-        <div id="live-split-handle" class="split-handle hidden" role="slider" aria-label="Live Raw vs Flagship split divider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0">
-          <div class="split-line"></div>
-          <div class="split-knob">⇆</div>
-        </div>
-
-        <!-- Toggleable Test HUD -->
-        <aside id="test-hud" class="test-hud hidden" aria-label="Live Test HUD">
-          <div><span>FPS</span><strong id="hud-fps">--</strong></div>
-          <div><span>GPU</span><strong id="hud-gpu">-- ms</strong></div>
-          <div><span>Res</span><strong id="hud-res">--</strong></div>
-          <div><span>Heap</span><strong id="hud-heap">-- MB</strong></div>
-        </aside>
-
-        <!-- Focus & 350ms Stabilization Reticle -->
-        <div id="focus-reticle" class="focus-reticle" aria-hidden="true">
-          <svg viewBox="0 0 80 80" class="reticle-svg">
-            <circle cx="40" cy="40" r="34" class="reticle-track" />
-            <circle id="reticle-progress" cx="40" cy="40" r="34" class="reticle-fill" />
-          </svg>
-        </div>
-
-        <!-- Live Status Toast -->
         <div id="status-toast" class="status-toast hidden" role="status" aria-live="polite">
           Ready
         </div>
-
-        <!-- Super-Resolution Zoom Selector (Capped at 3.0x) -->
-        <div class="zoom-bar" role="group" aria-label="Super-Resolution Zoom">
-          <button class="zoom-btn active" data-zoom="1" type="button">1x</button>
-          <button class="zoom-btn" data-zoom="2" type="button">2x</button>
-          <button class="zoom-btn" data-zoom="3" type="button">3x</button>
-        </div>
-
-        <!-- Portrait Bokeh Control -->
-        <div id="portrait-bar" class="floating-control hidden">
-          <label for="slider-bokeh">Aperture</label>
-          <input id="slider-bokeh" type="range" min="0.2" max="1.0" step="0.05" value="0.75" />
-          <span id="val-bokeh">f/1.8</span>
-        </div>
-
-        <!-- Pro Manual Drawer (Exposure, Manual Focus Distance, Color Temperature) -->
-        <section id="pro-drawer" class="pro-drawer hidden" aria-label="Pro Manual Camera Controls">
-          <div class="pro-row">
-            <div class="pro-label">
-              <span>Exposure</span>
-              <span id="badge-ev" class="cap-tag">SW</span>
-            </div>
-            <input id="pro-ev" type="range" min="-2" max="2" step="0.1" value="0" />
-            <span id="val-ev" class="pro-val">+0.0</span>
-          </div>
-          <div class="pro-row">
-            <div class="pro-label">
-              <span>Focus</span>
-              <span id="badge-focus" class="cap-tag">AUTO</span>
-            </div>
-            <input id="pro-focus" type="range" min="0" max="1" step="0.05" value="0.5" />
-            <span id="val-focus" class="pro-val">Auto</span>
-          </div>
-          <div class="pro-row">
-            <div class="pro-label">
-              <span>Temp</span>
-              <span id="badge-wb" class="cap-tag">SW</span>
-            </div>
-            <input id="pro-wb" type="range" min="3200" max="7500" step="100" value="5500" />
-            <span id="val-wb" class="pro-val">5500K</span>
-          </div>
-        </section>
       </div>
     </main>
 
-    <!-- Bottom Controls: Color Profiles, Modes & Shutter -->
+    <!-- Bottom Controls: L-TrueColor Profiles & Shutter -->
     <footer class="control-dock">
-      <div class="profile-strip" role="group" aria-label="Flagship Color Science Profiles">
-        <button class="profile-btn active" data-profile="pixel" type="button">Pixel True</button>
-        <button class="profile-btn" data-profile="leica" type="button">Leica Cinema</button>
-        <button class="profile-btn" data-profile="vivid" type="button">iPhone Vivid</button>
+      <div class="profile-strip" role="group" aria-label="L-TrueColor Profiles">
+        <button class="profile-btn active" data-profile="natural" type="button">Lumina Natural</button>
+        <button class="profile-btn" data-profile="cinema" type="button">Lumina Cinema</button>
+        <button class="profile-btn" data-profile="pop" type="button">Lumina Pop</button>
       </div>
-
-      <nav class="mode-strip" aria-label="Shooting Modes">
-        <button class="mode-btn active" data-mode="hdr" type="button">HDR+</button>
-        <button class="mode-btn" data-mode="night" type="button">Night Sight</button>
-        <button class="mode-btn" data-mode="portrait" type="button">DSLR Portrait</button>
-        <button class="mode-btn" data-mode="pro" type="button">Pro Manual</button>
-      </nav>
 
       <div class="shutter-row">
         <button id="btn-last-shot" class="thumb-btn" type="button" disabled title="Open last comparison">
-          <img id="last-thumb" alt="Last captured photo" class="hidden" />
-          <span id="thumb-empty" class="thumb-placeholder">HDR+</span>
+          <img id="last-thumb" alt="Last processed photo" class="hidden" />
+          <span id="thumb-empty" class="thumb-placeholder">RAW</span>
         </button>
 
-        <button id="btn-shutter" class="shutter-btn" type="button" aria-label="Capture computational photo">
-          <svg viewBox="0 0 84 84" class="shutter-ring" aria-hidden="true">
-            <circle cx="42" cy="42" r="38" class="shutter-ring-bg" />
-            <circle id="shutter-ring-progress" cx="42" cy="42" r="38" class="shutter-ring-fg" />
-          </svg>
+        <button id="btn-shutter" class="shutter-btn" type="button" aria-label="Capture photo">
+          <span class="shutter-ring"></span>
           <span class="shutter-core"></span>
         </button>
 
@@ -168,26 +79,26 @@
       </div>
     </footer>
 
-    <!-- Post-Capture Interactive Before / After Comparison Modal -->
-    <section id="compare-modal" class="compare-modal hidden" role="dialog" aria-modal="true" aria-label="Before and After Comparison">
+    <!-- Post-Capture Comparison & Quality Validation Modal -->
+    <section id="compare-modal" class="compare-modal hidden" role="dialog" aria-modal="true" aria-label="Before and After Quality Report">
       <header class="compare-header">
         <button id="btn-retake" class="text-btn" type="button">← Camera</button>
         <div class="compare-title-wrap">
-          <span class="compare-title">Before vs. Flagship</span>
-          <span id="compare-telemetry" class="compare-sub">4 frames • GPU</span>
+          <span class="compare-title">Quality Validation</span>
+          <span id="compare-summary" class="compare-sub">Lumina Engine</span>
         </div>
-        <span id="mem-clean-badge" class="pill-badge ok">RAM Freed</span>
+        <span class="pill-badge ok">Pooled GPU</span>
       </header>
 
       <div class="compare-stage">
         <div id="split-container" class="split-container">
-          <img id="img-after" class="split-img" alt="After WebGL2 computational processing" />
+          <img id="img-after" class="split-img" alt="After Lumina Core Pipeline" />
           <div id="before-clip" class="before-clip">
-            <img id="img-before" class="split-img" alt="Before raw sensor frame" />
+            <img id="img-before" class="split-img" alt="Before raw capture" />
           </div>
 
           <span class="split-tag tag-before">BEFORE • Raw</span>
-          <span class="split-tag tag-after">AFTER • Flagship</span>
+          <span class="split-tag tag-after">AFTER • Lumina</span>
 
           <div id="split-handle" class="split-handle" role="slider" aria-label="Split screen comparison slider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0">
             <div class="split-line"></div>
@@ -196,17 +107,20 @@
         </div>
       </div>
 
+      <!-- Numerical Quality Validation Report -->
+      <section id="validation-report" class="validation-report" aria-label="Quality Metrics Report"></section>
+
       <footer class="compare-actions">
         <button id="btn-save-proof" class="action-btn secondary" type="button">
           Save Side-by-Side Proof
         </button>
         <button id="btn-save-full" class="action-btn primary" type="button">
-          Save Full-Res Photo
+          Save Full-Res JPEG (95%)
         </button>
       </footer>
     </section>
   </div>
 
-  <script type="module" src="./app.js"></script>
+  <script type="module" src="./src/app.js"></script>
 </body>
 </html>

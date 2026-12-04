@@ -1,14 +1,16 @@
-const CACHE_VERSION = 'luminacam-v15';
+const CACHE_VERSION = 'luminacam-sprint01-v2';
 const APP_SHELL = [
   './',
   './index.html',
   './styles.css',
-  './app.js',
-  './capture-engine.js',
-  './aligner.js',
-  './webgl-processor.js',
-  './portrait-segmenter.js',
   './manifest.json',
+  './src/app.js',
+  './src/core/lumina-core.js',
+  './src/core/pipeline.js',
+  './src/engines/l-truecolor.js',
+  './src/engines/l-tonemap.js',
+  './src/engines/l-cleardetail.js',
+  './src/renderer/lumina-renderer.js',
   './icons/icon.svg',
   './icons/icon-192.png',
   './icons/icon-512.png',
@@ -37,12 +39,10 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
 
-  // Never serve sw.js itself from cache
   if (url.origin === self.location.origin && url.pathname.endsWith('/sw.js')) {
     return;
   }
 
-  // HTML navigation: network-first with instant offline cache fallback
   const isHtmlNav =
     request.mode === 'navigate' &&
     (url.pathname === '/' || url.pathname.endsWith('/') || url.pathname.endsWith('.html'));
@@ -62,8 +62,6 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Same-origin JS/CSS/manifest/icons: network-first when online so deployments update immediately,
-  // with full offline cache fallback when offline
   if (url.origin === self.location.origin) {
     event.respondWith(
       fetch(request)
@@ -75,24 +73,6 @@ self.addEventListener('fetch', (event) => {
           return res;
         })
         .catch(() => caches.match(request, { ignoreSearch: true }))
-    );
-    return;
-  }
-
-  // Runtime cache for MediaPipe selfie segmentation model/wasm assets
-  if (url.hostname === 'cdn.jsdelivr.net' && url.pathname.includes('selfie_segmentation')) {
-    event.respondWith(
-      caches.match(request).then(
-        (cached) =>
-          cached ||
-          fetch(request).then((res) => {
-            if (res && res.ok) {
-              const copy = res.clone();
-              caches.open(CACHE_VERSION).then((cache) => cache.put(request, copy));
-            }
-            return res;
-          })
-      )
     );
   }
 });
